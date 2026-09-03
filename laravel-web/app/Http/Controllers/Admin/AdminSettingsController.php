@@ -45,7 +45,7 @@ class AdminSettingsController extends BaseController
         // Platform settings
         $platform = [
             'app_name' => Setting::getValue('app_name', 1, 'GymXBook'),
-            'app_version' => Setting::getValue('app_version', 1, '1.1.0'),
+            'app_version' => Setting::getValue('app_version', 1, '1.2.4'),
             'app_download_url' => Setting::getValue('app_download_url', 1, ''),
             'force_update' => Setting::getValue('force_update', 1, '0'),
             'update_message' => Setting::getValue('update_message', 1, 'A new version of GymXBook is available.'),

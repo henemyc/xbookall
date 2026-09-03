@@ -31,7 +31,7 @@ class _MembersListScreenState extends ConsumerState<MembersListScreen> {
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
     final position = _scrollCtrl.position;
-    final collapse = (position.pixels / 140).clamp(0.0, 1.0);
+    final collapse = (position.pixels / 140).clamp(0.0, 1.0).toDouble();
     if ((collapse - _addFabCollapse).abs() > 0.01) setState(() => _addFabCollapse = collapse);
     if (position.pixels >= position.maxScrollExtent - 280) {
       ref.read(membersProvider.notifier).loadMore();
@@ -175,7 +175,9 @@ class _MembersListScreenState extends ConsumerState<MembersListScreen> {
                                           Row(children: [
                                             Flexible(child: Text(m.name, style: context.typo.titleSmall?.copyWith(fontSize: 15), overflow: TextOverflow.ellipsis)),
                                             const SizedBox(width: 6),
-                                            Icon(m.isActive ? Icons.verified_rounded : Icons.block_rounded, size: 15, color: m.isActive ? AppTheme.success : AppTheme.danger),
+                                            // Existing green tick now dynamic based on Aadhaar - only show if Aadhaar uploaded
+                                            if (m.hasAadhaar)
+                                              Icon(Icons.verified_rounded, size: 15, color: AppTheme.success),
                                             if (m.isFrozen) ...[
                                               const SizedBox(width: 4),
                                               Icon(Icons.ac_unit_rounded, size: 13, color: AppTheme.info),

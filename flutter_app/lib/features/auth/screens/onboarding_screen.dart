@@ -260,12 +260,12 @@ class _Reveal extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final total = 420 + delayMs;
-    final start = (delayMs / total).clamp(0.0, 0.9);
+    final start = (delayMs / total).clamp(0.0, 0.9).toDouble();
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: Duration(milliseconds: total),
       curve: Interval(start, 1.0, curve: Curves.easeOutCubic),
-      builder: (context, v, child) => Opacity(opacity: v.clamp(0, 1), child: Transform.translate(offset: Offset(0, offset * (1 - v)), child: child)),
+      builder: (context, v, child) => Opacity(opacity: v.clamp(0, 1).toDouble(), child: Transform.translate(offset: Offset(0, offset * (1 - v)), child: child)),
       child: child,
     );
   }
@@ -301,8 +301,8 @@ class _AnimatedWordsState extends State<_AnimatedWords> with SingleTickerProvide
           alignment: WrapAlignment.center,
           children: words.map((w) {
             final i = index++;
-            final start = (i * 0.085).clamp(0.0, 0.72);
-            final end = (start + 0.26).clamp(0.0, 1.0);
+            final start = (i * 0.085).clamp(0.0, 0.72).toDouble();
+            final end = (start + 0.26).clamp(0.0, 1.0).toDouble();
             final anim = CurvedAnimation(parent: _c, curve: Interval(start, end, curve: Curves.easeOutCubic));
             return AnimatedBuilder(
               animation: anim,

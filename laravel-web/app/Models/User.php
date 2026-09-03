@@ -42,6 +42,8 @@ class User extends Authenticatable
         'last_app_platform',
         'last_app_version',
         'last_app_ip',
+        'trial_discount_used',
+        'trial_offer_ends_at',
     ];
 
     // Always expose a display-ready URL in API user payloads. The path remains
@@ -66,6 +68,8 @@ class User extends Authenticatable
             'last_login_at' => 'datetime',
             'password_changed_at' => 'datetime',
             'last_app_opened_at' => 'datetime',
+            'trial_discount_used' => 'boolean',
+            'trial_offer_ends_at' => 'datetime',
         ];
     }
 

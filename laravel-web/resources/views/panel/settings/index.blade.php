@@ -163,7 +163,7 @@
                 </div>
                 <div class="col-md-4 text-md-end mt-3 mt-md-0">
                     <div class="small text-muted">
-                        App version: <strong>1.0.0</strong><br>
+                        App version: <strong>1.2.4</strong><br>
                         Platform: <strong>GymXBook</strong>
                     </div>
                 </div>

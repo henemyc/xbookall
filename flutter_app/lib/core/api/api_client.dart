@@ -22,7 +22,7 @@ class ApiClient {
   // Token: Authorization: Bearer
   // ========================================================
   static const String baseUrl = 'https://web.gymxbook.com/api';
-  static const String appVersion = '1.2.2';
+  static const String appVersion = '1.2.5';
   static String? _cachedToken;
   static final StreamController<void> _authExpiredController = StreamController<void>.broadcast();
   static Stream<void> get authExpired => _authExpiredController.stream;
@@ -426,6 +426,8 @@ class ApiClient {
     if (todayCheckins is List) out['today_checkins'] = todayCheckins;
     final gymInfo = out['gym_info'] ?? _findApiKey(res.data, 'gym_info');
     if (gymInfo is Map) out['gym_info'] = Map<String, dynamic>.from(gymInfo);
+    final trialOffer = out['trial_offer'] ?? _findApiKey(res.data, 'trial_offer');
+    if (trialOffer is Map) out['trial_offer'] = Map<String, dynamic>.from(trialOffer);
     return out;
   }
 
@@ -1103,6 +1105,8 @@ class ApiClient {
     final res = await getV1('/subscription/plans');
     final out = _unwrapList(res.data, 'tiers');
     if (out['plans'] == null && out['data'] is List) out['plans'] = out['data'];
+    final trialOffer = out['trial_offer'] ?? _findApiKey(res.data, 'trial_offer');
+    if (trialOffer is Map) out['trial_offer'] = Map<String, dynamic>.from(trialOffer);
     return out;
   }
 

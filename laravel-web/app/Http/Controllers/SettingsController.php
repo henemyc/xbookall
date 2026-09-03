@@ -14,7 +14,7 @@ class SettingsController extends BaseController
     public function appUpdate(Request $request): JsonResponse
     {
         $currentVersion = $this->cleanVersion($request->get('current_version', '0.0.0'));
-        $latestVersion = $this->cleanVersion(Setting::getValue('app_version', 1, '1.1.0'));
+        $latestVersion = $this->cleanVersion(Setting::getValue('app_version', 1, '1.2.4'));
         $downloadUrl = Setting::getValue('app_download_url', 1, '');
         $forceUpdate = Setting::getValue('force_update', 1, '0') == '1';
         $message = Setting::getValue('update_message', 1, 'A new version of GymXBook is available.');

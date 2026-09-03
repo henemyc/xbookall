@@ -32,11 +32,13 @@ class SubscriptionController extends BaseController
             return $this->error('Only gym owners can manage subscription', 403);
         }
 
+        $this->ensureTrialDiscountColumns();
+
         // New SaaS tier system: Bronze / Silver / Gold with duration pricing.
         $tiers = [];
+        $trialOffer = $this->getTrialOffer($user);
+
         if (\Illuminate\Support\Facades\Schema::hasTable('subscription_tiers')) {
-            // Load card features with raw queries so the app keeps working even
-            // when the Eloquent model file / relation is missing on a server.
             $cardFeaturesByTier = [];
             if (\Illuminate\Support\Facades\Schema::hasTable('subscription_tier_card_features')) {
                 foreach (DB::table('subscription_tier_card_features')
@@ -59,7 +61,14 @@ class SubscriptionController extends BaseController
                 ->where('is_active', true)
                 ->orderBy('sort_order')
                 ->get()
-                ->map(function ($tier) use ($cardFeaturesByTier) {
+                ->map(function ($tier) use ($cardFeaturesByTier, $trialOffer) {
+                    $code = strtolower($tier->code ?? '');
+                    $discountForTier = 0;
+                    if ($trialOffer && ($trialOffer['is_active'] ?? false)) {
+                        $discounts = $trialOffer['discounts'] ?? [];
+                        $discountForTier = $discounts[$code] ?? 0;
+                    }
+
                     return [
                         'id' => $tier->id,
                         'code' => $tier->code,
@@ -81,18 +90,26 @@ class SubscriptionController extends BaseController
                             ];
                         })->values(),
                         'card_features' => $cardFeaturesByTier[$tier->id] ?? [],
-                        'prices' => $tier->prices->map(function ($price) {
+                        'prices' => $tier->prices->map(function ($price) use ($discountForTier, $code) {
+                            $original = (float) $price->price;
+                            $hasDiscount = $discountForTier > 0;
+                            $discounted = $hasDiscount ? max(0, $original - $discountForTier) : $original;
                             return [
                                 'id' => $price->id,
                                 'billing_cycle' => $price->billing_cycle,
                                 'duration_months' => $price->duration_months,
-                                'price' => (float) $price->price,
+                                'price' => $hasDiscount ? $discounted : $original,
+                                'original_price' => $original,
+                                'discounted_price' => $discounted,
+                                'discount_amount' => $hasDiscount ? $discountForTier : 0,
+                                'has_trial_discount' => $hasDiscount,
                                 'strike_price' => $price->strike_price === null ? null : (float) $price->strike_price,
-                                'discount_text' => $price->discount_text,
+                                'discount_text' => $hasDiscount ? ('Trial Offer: Rs ' . $discountForTier . ' OFF') : $price->discount_text,
                                 'is_active' => (bool) $price->is_active,
                                 'sort_order' => $price->sort_order,
                             ];
                         })->values(),
+                        'trial_discount_amount' => $discountForTier,
                     ];
                 })->values();
         }
@@ -137,6 +154,7 @@ class SubscriptionController extends BaseController
             'days_left' => $daysLeft,
             'is_expired' => $isExpired,
             'subscription_expire_date' => $expiry ? \Carbon\Carbon::parse($expiry)->toDateString() : null,
+            'trial_offer' => $trialOffer,
             'default_gateway' => $gateway ? [
                 'key' => $gateway->gateway_key,
                 'name' => $gateway->name,
@@ -156,6 +174,8 @@ class SubscriptionController extends BaseController
             return $this->error('Only gym owners can buy subscription', 403);
         }
 
+        $this->ensureTrialDiscountColumns();
+        $trialOffer = $this->getTrialOffer($user);
 
         $gateway = $this->defaultGateway();
         if (!$gateway || !$gateway->enabled) {
@@ -210,6 +230,9 @@ class SubscriptionController extends BaseController
         $billingCycle = null;
         $durationMonths = null;
 
+        $discountAmount = 0;
+        $originalAmount = 0;
+
         if ($isTierFlow) {
             $tierPrice = SubscriptionTierPrice::with('tier')->find((int) $request->subscription_tier_price_id);
             if (!$tierPrice || !$tierPrice->tier) return $this->error('Invalid subscription duration selected.', 400);
@@ -220,8 +243,23 @@ class SubscriptionController extends BaseController
                 return $this->error('Plan and price selection mismatch.', 400);
             }
 
-            $amount = round((float) $tierPrice->price, 2);
+            $originalAmount = round((float) $tierPrice->price, 2);
+            $amount = $originalAmount;
+
+            // Apply trial discount if active
+            if ($trialOffer && ($trialOffer['is_active'] ?? false)) {
+                $code = strtolower($tier->code ?? '');
+                $discounts = $trialOffer['discounts'] ?? [];
+                $discountAmount = $discounts[$code] ?? 0;
+                if ($discountAmount > 0) {
+                    $amount = max(1, $originalAmount - $discountAmount);
+                }
+            }
+
             $title = $tier->name . ' - ' . $tierPrice->duration_months . ' Month' . ($tierPrice->duration_months == 1 ? '' : 's');
+            if ($discountAmount > 0) {
+                $title .= ' (Trial -Rs' . $discountAmount . ')';
+            }
             $tierId = $tier->id;
             $tierPriceId = $tierPrice->id;
             $billingCycle = $tierPrice->billing_cycle;
@@ -230,7 +268,8 @@ class SubscriptionController extends BaseController
             if (!$request->filled('plan_id')) return $this->error('Please select a subscription plan.', 422);
             $legacyPlan = Subscription::find((int) $request->plan_id);
             if (!$legacyPlan || (float) $legacyPlan->package_amount <= 0) return $this->error('Invalid subscription plan', 400);
-            $amount = round((float) $legacyPlan->package_amount, 2);
+            $originalAmount = round((float) $legacyPlan->package_amount, 2);
+            $amount = $originalAmount;
             $title = $legacyPlan->title ?? 'Plan';
             $planId = $legacyPlan->id;
             $billingCycle = $legacyPlan->interval ?? null;
@@ -282,8 +321,8 @@ class SubscriptionController extends BaseController
         $razorpayCustomerPhone = $this->razorpayPhone($customerPhone);
         $customerEmail = filter_var($user->email, FILTER_VALIDATE_EMAIL) ? $user->email : 'support@gymxbook.com';
 
-        $createOrder = function (array $extra) use ($orderId, $user, $planId, $tierId, $tierPriceId, $type, $billingCycle, $durationMonths, $amount) {
-            return SubscriptionOrder::create(array_merge([
+        $createOrder = function (array $extra) use ($orderId, $user, $planId, $tierId, $tierPriceId, $type, $billingCycle, $durationMonths, $amount, $discountAmount, $originalAmount) {
+            $base = [
                 'order_id' => $orderId,
                 'parent_id' => $user->id,
                 'plan_id' => $planId,
@@ -293,15 +332,25 @@ class SubscriptionController extends BaseController
                 'billing_cycle' => $billingCycle,
                 'duration_months' => $durationMonths,
                 'amount' => $amount,
-            ], $extra));
+            ];
+            // Store discount if column exists (migration may add later)
+            if ($discountAmount > 0 && \Illuminate\Support\Facades\Schema::hasColumn('subscription_orders', 'discount_amount')) {
+                $base['discount_amount'] = $discountAmount;
+                if (\Illuminate\Support\Facades\Schema::hasColumn('subscription_orders', 'original_amount')) {
+                    $base['original_amount'] = $originalAmount;
+                }
+            }
+            return SubscriptionOrder::create(array_merge($base, $extra));
         };
 
-        $returnPayload = function (SubscriptionOrder $created, string $gatewayKey, string $gatewayName, bool $sandbox = false) use ($amount) {
+        $returnPayload = function (SubscriptionOrder $created, string $gatewayKey, string $gatewayName, bool $sandbox = false) use ($amount, $discountAmount, $originalAmount) {
             return $this->success([
                 'order_id' => $created->order_id,
                 'link_id' => $created->link_id,
                 'payment_link' => $created->link_url,
                 'amount' => $amount,
+                'original_amount' => $originalAmount ?: $amount,
+                'discount_amount' => $discountAmount,
                 'gateway' => $gatewayKey,
                 'gateway_name' => $gatewayName,
                 'expires_in_seconds' => 45 * 60,
@@ -643,6 +692,7 @@ class SubscriptionController extends BaseController
             $plan = null;
             $title = '';
             $amountExpected = 0;
+            $amountExpectedDiscounted = null;
             $months = 1;
 
             if ($isTierOrder) {
@@ -652,6 +702,31 @@ class SubscriptionController extends BaseController
                 $title = $tier->name;
                 $amountExpected = (float) $tierPrice->price;
                 $months = max(1, (int) $tierPrice->duration_months);
+
+                // Check if this order had a trial discount
+                $this->ensureTrialDiscountColumns();
+                $trialOfferForValidation = $this->getTrialOffer($user);
+                // Also allow discount even if trial just expired but order was created during trial
+                $code = strtolower($tier->code ?? '');
+                $possibleDiscounts = ['bronze' => 50, 'silver' => 100, 'gold' => 0];
+                $discountFromOrder = 0;
+                if (\Illuminate\Support\Facades\Schema::hasColumn('subscription_orders', 'discount_amount')) {
+                    $discountFromOrder = (float) ($order->discount_amount ?? 0);
+                } else {
+                    // Infer from amount difference if trial was active at order creation
+                    if ($trialOfferForValidation && ($trialOfferForValidation['is_active'] ?? false)) {
+                        $discountFromOrder = $trialOfferForValidation['discounts'][$code] ?? 0;
+                    } else {
+                        // Check if order amount is less than expected by 50 or 100 (trial)
+                        $diff = round($amountExpected - (float)$order->amount, 2);
+                        if (in_array($diff, [50, 100])) {
+                            $discountFromOrder = $diff;
+                        }
+                    }
+                }
+                if ($discountFromOrder > 0) {
+                    $amountExpectedDiscounted = max(1, $amountExpected - $discountFromOrder);
+                }
             } else {
                 $plan = Subscription::find($order->plan_id);
                 if (!$plan) return $this->error('Plan not found', 400);
@@ -669,35 +744,91 @@ class SubscriptionController extends BaseController
                 ]);
             }
 
-            // Security: only activate if amount matches the selected plan/price.
-            if (round((float) $order->amount, 2) !== round($amountExpected, 2)) {
+            // Security: only activate if amount matches expected or discounted expected
+            $orderAmt = round((float) $order->amount, 2);
+            $expectedRounded = round($amountExpected, 2);
+            $discountedRounded = $amountExpectedDiscounted !== null ? round($amountExpectedDiscounted, 2) : null;
+
+            $amountValid = ($orderAmt === $expectedRounded) || ($discountedRounded !== null && $orderAmt === $discountedRounded);
+            // Also allow if discount_amount column says discounted
+            if (!$amountValid && $isTierOrder && $discountedRounded === null) {
+                // Legacy fallback: if order has discount_amount, compute
+                $possible = [50, 100];
+                foreach ($possible as $pd) {
+                    if (round($amountExpected - $pd, 2) === $orderAmt) {
+                        $amountValid = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!$amountValid) {
                 $order->update(['status' => 'FAILED']);
                 return $this->error('Payment amount mismatch. Please contact support.', 400);
             }
 
             $today = now('Asia/Kolkata')->startOfDay();
+            $nowKolkata = now('Asia/Kolkata');
             $currentExpiry = $user->subscription_ends_at
                 ? \Carbon\Carbon::parse($user->subscription_ends_at)->startOfDay()
                 : ($user->subscription_expire_date ? $user->subscription_expire_date->copy()->startOfDay() : null);
 
-            $baseDate = ($currentExpiry && $currentExpiry->greaterThan($today)) ? $currentExpiry : $today;
-            $newExpiryDate = $baseDate->copy()->addMonthsNoOverflow($months);
+            // Bug fix: If membership is expiring today (06-08-2026), renewal should start next day (07-08-2026)
+            // Logic: newStart = max(currentExpiry +1 day, today)
+            // If active (expiry >= today): extend from expiry, start = expiry+1, expiry = expiry+months
+            // If expired (expiry < today or null): start = today, expiry = today+months
+            if ($currentExpiry) {
+                $candidateStart = $currentExpiry->copy()->addDay();
+                $newStartDate = $candidateStart->greaterThan($today) ? $candidateStart : $today;
+                if ($currentExpiry->greaterThanOrEqualTo($today)) {
+                    // Active / expiring today: extend from current expiry
+                    $newExpiryDate = $currentExpiry->copy()->addMonthsNoOverflow($months);
+                } else {
+                    // Already expired: start today, expiry today+months
+                    $newExpiryDate = $today->copy()->addMonthsNoOverflow($months);
+                }
+            } else {
+                $newStartDate = $today;
+                $newExpiryDate = $today->copy()->addMonthsNoOverflow($months);
+            }
+
             $newExpiry = $newExpiryDate->toDateString();
 
             $userUpdate = [
                 'subscription_expire_date' => $newExpiry,
             ];
 
+            // Mark trial discount as used if this order used discount
+            $wasTrialDiscountUsed = false;
+            if ($isTierOrder && $amountExpectedDiscounted !== null && $orderAmt === $amountExpectedDiscounted) {
+                $wasTrialDiscountUsed = true;
+            } elseif ($isTierOrder && $orderAmt < $expectedRounded) {
+                $wasTrialDiscountUsed = true;
+            }
+
             if ($isTierOrder) {
                 $userUpdate = array_merge($userUpdate, [
                     'subscription_tier_id' => $tier->id,
                     'subscription_price_id' => $tierPrice->id,
                     'subscription_status' => 'active',
-                    'subscription_started_at' => now('Asia/Kolkata'),
+                    'subscription_started_at' => $newStartDate->copy()->startOfDay(),
                     'subscription_ends_at' => $newExpiryDate->endOfDay(),
                 ]);
+                if ($wasTrialDiscountUsed) {
+                    if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'trial_discount_used')) {
+                        $userUpdate['trial_discount_used'] = true;
+                    }
+                    if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'trial_offer_ends_at')) {
+                        // Optionally close trial offer
+                        $userUpdate['trial_offer_ends_at'] = $nowKolkata;
+                    }
+                }
             } else {
                 $userUpdate['subscription'] = $plan->id;
+                if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'subscription_started_at')) {
+                    $userUpdate['subscription_started_at'] = $newStartDate->copy()->startOfDay();
+                    $userUpdate['subscription_ends_at'] = $newExpiryDate->endOfDay();
+                }
             }
 
             $user->update($userUpdate);
@@ -709,11 +840,11 @@ class SubscriptionController extends BaseController
                     ?? ($cashfreePayload['payments'][0]['payment_id'] ?? null)
                     ?? $order->gateway_payment_id,
                 'cf_order_id' => $cashfreePayload['order_id'] ?? $cashfreePayload['cf_order_id'] ?? $order->cf_order_id,
-                'starts_at' => $order->starts_at ?: now('Asia/Kolkata'),
+                'starts_at' => $order->starts_at ?: $newStartDate->copy()->startOfDay(),
                 'ends_at' => $order->ends_at ?: $newExpiryDate->endOfDay(),
             ]);
 
-            $this->logActivity('subscription', 'activated', 'subscription_orders', $order->id, 'Activated subscription: ' . $title, null, ['new_expiry' => $newExpiry, 'tier_id' => $tier?->id]);
+            $this->logActivity('subscription', 'activated', 'subscription_orders', $order->id, 'Activated subscription: ' . $title, null, ['new_expiry' => $newExpiry, 'tier_id' => $tier?->id, 'discount_used' => $wasTrialDiscountUsed]);
 
             return $this->success([
                 'status' => 'PAID',
@@ -1129,6 +1260,168 @@ class SubscriptionController extends BaseController
         $digits = $this->cleanPhone($phone);
         // Razorpay hosted checkout pre-fills contact more reliably with country code.
         return '+91' . $digits;
+    }
+
+    private function ensureTrialDiscountColumns(): void
+    {
+        try {
+            if (!\Illuminate\Support\Facades\Schema::hasTable('users')) return;
+            if (!\Illuminate\Support\Facades\Schema::hasColumn('users', 'trial_discount_used')) {
+                \Illuminate\Support\Facades\Schema::table('users', function ($table) {
+                    $table->boolean('trial_discount_used')->default(false)->after('subscription_status');
+                });
+            }
+            if (!\Illuminate\Support\Facades\Schema::hasColumn('users', 'trial_offer_ends_at')) {
+                \Illuminate\Support\Facades\Schema::table('users', function ($table) {
+                    $table->timestamp('trial_offer_ends_at')->nullable()->after('trial_discount_used');
+                });
+            }
+            if (!\Illuminate\Support\Facades\Schema::hasTable('subscription_orders')) return;
+            if (!\Illuminate\Support\Facades\Schema::hasColumn('subscription_orders', 'discount_amount')) {
+                \Illuminate\Support\Facades\Schema::table('subscription_orders', function ($table) {
+                    $table->decimal('discount_amount', 10, 2)->default(0)->after('amount');
+                });
+            }
+            if (!\Illuminate\Support\Facades\Schema::hasColumn('subscription_orders', 'original_amount')) {
+                \Illuminate\Support\Facades\Schema::table('subscription_orders', function ($table) {
+                    $table->decimal('original_amount', 10, 2)->nullable()->after('discount_amount');
+                });
+            }
+        } catch (\Throwable $e) {
+            Log::warning('ensureTrialDiscountColumns failed: ' . $e->getMessage());
+        }
+    }
+
+    private function getTrialOffer(User $user): ?array
+    {
+        try {
+            // One-time per owner: if already used, no offer
+            if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'trial_discount_used')) {
+                if (!empty($user->trial_discount_used)) {
+                    return [
+                        'is_active' => false,
+                        'used' => true,
+                        'ends_at' => null,
+                        'starts_at' => null,
+                        'seconds_remaining' => 0,
+                        'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                        'reason' => 'already_used',
+                    ];
+                }
+            }
+
+            // Must be in trial status
+            $status = strtolower((string) ($user->subscription_status ?? ''));
+            if ($status !== 'trial') {
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => null,
+                    'starts_at' => null,
+                    'seconds_remaining' => 0,
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'not_in_trial',
+                ];
+            }
+
+            // Determine trial end: prefer trial_offer_ends_at, else subscription_ends_at, else subscription_expire_date
+            $endsAt = null;
+            if (!empty($user->trial_offer_ends_at)) {
+                $endsAt = \Carbon\Carbon::parse($user->trial_offer_ends_at);
+            } elseif (!empty($user->subscription_ends_at)) {
+                $endsAt = \Carbon\Carbon::parse($user->subscription_ends_at);
+            } elseif (!empty($user->subscription_expire_date)) {
+                $endsAt = \Carbon\Carbon::parse($user->subscription_expire_date)->endOfDay();
+            }
+
+            if (!$endsAt) {
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => null,
+                    'starts_at' => null,
+                    'seconds_remaining' => 0,
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'no_expiry',
+                ];
+            }
+
+            // Determine trial start: subscription_started_at or created_at
+            $trialStartedAt = null;
+            if (!empty($user->subscription_started_at)) {
+                $trialStartedAt = \Carbon\Carbon::parse($user->subscription_started_at);
+            } elseif (!empty($user->created_at)) {
+                $trialStartedAt = \Carbon\Carbon::parse($user->created_at);
+            } else {
+                // Fallback: assume trial started 7 days before expiry
+                $trialStartedAt = $endsAt->copy()->subDays(7);
+            }
+
+            // Offer should be shown only from Day 3 to Day 7 (hide on Day 1-2)
+            // Day 1 = trialStartedAt, Day 3 = trialStartedAt + 2 days
+            $offerStartsAt = $trialStartedAt->copy()->addDays(2)->startOfDay();
+
+            $now = now('Asia/Kolkata');
+
+            // Check if offer window has started
+            if ($now->lt($offerStartsAt)) {
+                $secondsUntilStart = (int) $now->diffInSeconds($offerStartsAt, false);
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => $endsAt->toIso8601String(),
+                    'starts_at' => $offerStartsAt->toIso8601String(),
+                    'ends_at_human' => $endsAt->format('d-m-Y H:i:s'),
+                    'starts_at_human' => $offerStartsAt->format('d-m-Y H:i:s'),
+                    'seconds_remaining' => max(0, (int) $now->diffInSeconds($endsAt, false)),
+                    'seconds_until_start' => max(0, $secondsUntilStart),
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'not_started_yet',
+                    'visible_from_day' => 3,
+                ];
+            }
+
+            // Check if trial/offer expired
+            if ($now->gte($endsAt)) {
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => $endsAt->toIso8601String(),
+                    'starts_at' => $offerStartsAt->toIso8601String(),
+                    'ends_at_human' => $endsAt->format('d-m-Y H:i:s'),
+                    'seconds_remaining' => 0,
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'expired',
+                ];
+            }
+
+            $secondsRemaining = (int) $now->diffInSeconds($endsAt, false);
+
+            return [
+                'is_active' => true,
+                'used' => false,
+                'ends_at' => $endsAt->toIso8601String(),
+                'starts_at' => $offerStartsAt->toIso8601String(),
+                'ends_at_human' => $endsAt->format('d-m-Y H:i:s'),
+                'starts_at_human' => $offerStartsAt->format('d-m-Y H:i:s'),
+                'seconds_remaining' => max(0, $secondsRemaining),
+                'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                'reason' => 'active',
+                'visible_from_day' => 3,
+                'visible_until_day' => 7,
+            ];
+        } catch (\Throwable $e) {
+            Log::warning('getTrialOffer failed: ' . $e->getMessage());
+            return [
+                'is_active' => false,
+                'used' => false,
+                'ends_at' => null,
+                'starts_at' => null,
+                'seconds_remaining' => 0,
+                'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                'reason' => 'error',
+            ];
+        }
     }
 
     private function monthsForInterval(?string $interval): int

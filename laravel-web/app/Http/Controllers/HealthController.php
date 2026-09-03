@@ -21,7 +21,7 @@ class HealthController extends BaseController
 
         return response()->json([
             'status' => 'ok',
-            'version' => '1.0.0',
+            'version' => '1.2.4',
             'php' => phpversion(),
             'laravel' => app()->version(),
             'database' => $dbStatus,

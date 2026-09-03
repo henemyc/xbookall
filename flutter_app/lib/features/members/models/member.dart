@@ -18,6 +18,11 @@ class Member {
   final String? city;
   final String? gender;
   final int traineeStatus; // 1=active, 2=expired, 3=frozen
+  final bool hasAadhaar;
+  final bool hasAadhaarFront;
+  final bool hasAadhaarBack;
+  final bool hasAadhaarComplete;
+  final int documentsCount;
 
   Member({
     required this.id,
@@ -35,9 +40,20 @@ class Member {
     this.city,
     this.gender,
     this.traineeStatus = 1,
+    this.hasAadhaar = false,
+    this.hasAadhaarFront = false,
+    this.hasAadhaarBack = false,
+    this.hasAadhaarComplete = false,
+    this.documentsCount = 0,
   });
 
   factory Member.fromJson(Map<String, dynamic> json) {
+    bool toBool(dynamic v) {
+      if (v == null) return false;
+      if (v is bool) return v;
+      final s = v.toString().toLowerCase();
+      return s == '1' || s == 'true' || s == 'yes';
+    }
     return Member(
       id: int.tryParse(json['id'].toString()) ?? 0,
       name: json['name'] ?? '',
@@ -54,6 +70,11 @@ class Member {
       city: json['city']?.toString(),
       gender: json['gender'],
       traineeStatus: int.tryParse(json['trainee_status']?.toString() ?? '1') ?? 1,
+      hasAadhaar: toBool(json['has_aadhaar']),
+      hasAadhaarFront: toBool(json['has_aadhaar_front']),
+      hasAadhaarBack: toBool(json['has_aadhaar_back']),
+      hasAadhaarComplete: toBool(json['has_aadhaar_complete']),
+      documentsCount: int.tryParse(json['documents_count']?.toString() ?? '0') ?? 0,
     );
   }
 

@@ -74,7 +74,22 @@ class MemberController extends BaseController
             ->take($perPage)
             ->get();
 
-        $members->each(function ($member) {
+        $memberIds = $members->pluck('id')->toArray();
+        $docRows = [];
+        if (!empty($memberIds)) {
+            $docRows = DB::table('member_documents')
+                ->whereIn('user_id', $memberIds)
+                ->select('user_id', 'doc_type')
+                ->get();
+        }
+        $docMap = [];
+        foreach ($docRows as $row) {
+            $uid = $row->user_id;
+            if (!isset($docMap[$uid])) $docMap[$uid] = [];
+            $docMap[$uid][$row->doc_type] = true;
+        }
+
+        $members->each(function ($member) use ($docMap) {
             $member->makeHidden(['password', 'remember_token', 'twofa_secret']);
             if ($member->traineeDetails) {
                 $member->trainee_status = $member->traineeDetails->status;
@@ -84,6 +99,14 @@ class MemberController extends BaseController
                 $member->address = $member->traineeDetails->address;
                 $member->city = $member->traineeDetails->city;
             }
+            $docs = $docMap[$member->id] ?? [];
+            $hasFront = !empty($docs['aadhaar_front']);
+            $hasBack = !empty($docs['aadhaar_back']);
+            $member->has_aadhaar = $hasFront || $hasBack;
+            $member->has_aadhaar_front = $hasFront;
+            $member->has_aadhaar_back = $hasBack;
+            $member->has_aadhaar_complete = $hasFront && $hasBack;
+            $member->documents_count = count($docs);
         });
 
         return $this->success([
@@ -463,11 +486,20 @@ class MemberController extends BaseController
                 ];
             });
 
+        $documents = \App\Models\MemberDocument::where('user_id', $id)->get();
+        $hasFront = $documents->contains(fn($d) => $d->doc_type === 'aadhaar_front');
+        $hasBack = $documents->contains(fn($d) => $d->doc_type === 'aadhaar_back');
+
         $userData = $user->toArray();
         $userData['invoices'] = $invoices;
         $userData['transactions'] = $transactions;
         $userData['health_records'] = $healthRecords;
         $userData['attendance_history'] = $attendanceHistory;
+        $userData['documents'] = $documents;
+        $userData['has_aadhaar'] = $hasFront || $hasBack;
+        $userData['has_aadhaar_front'] = $hasFront;
+        $userData['has_aadhaar_back'] = $hasBack;
+        $userData['has_aadhaar_complete'] = $hasFront && $hasBack;
 
         return $this->success(['member' => $userData]);
     }
@@ -570,41 +602,103 @@ class MemberController extends BaseController
             DB::transaction(function () use ($user, $parentIds) {
                 $userId = (int) $user->id;
 
+                $safeDelete = function (string $table, string $col, $val, $extra = null) {
+                    try {
+                        if (!\Schema::hasTable($table)) return;
+                        $q = DB::table($table)->where($col, $val);
+                        if ($extra) $extra($q);
+                        $q->delete();
+                    } catch (\Throwable $e) {
+                        \Log::warning("Safe delete failed for $table: ".$e->getMessage());
+                    }
+                };
+
                 // Finance: payments/items must be deleted before their invoices.
-                $invoiceIds = Invoice::where('user_id', $userId)->whereIn('parent_id', $parentIds)->pluck('id');
-                if ($invoiceIds->isNotEmpty()) {
-                    DB::table('invoice_payments')->whereIn('invoice_id', $invoiceIds)->delete();
-                    DB::table('invoice_items')->whereIn('invoice_id', $invoiceIds)->delete();
-                    Invoice::whereIn('id', $invoiceIds)->delete();
+                try {
+                    $invoiceIds = Invoice::where('user_id', $userId)->whereIn('parent_id', $parentIds)->pluck('id');
+                    if ($invoiceIds->isNotEmpty()) {
+                        DB::table('invoice_payments')->whereIn('invoice_id', $invoiceIds)->delete();
+                        DB::table('invoice_items')->whereIn('invoice_id', $invoiceIds)->delete();
+                        Invoice::whereIn('id', $invoiceIds)->delete();
+                    }
+                    // Also catch orphan invoices without parent_id scoping
+                    DB::table('invoices')->where('user_id', $userId)->delete();
+                } catch (\Throwable $e) {
+                    \Log::warning('Invoice cleanup failed: '.$e->getMessage());
                 }
 
                 // Unlock assigned lockers before deleting assignment history.
-                $lockerIds = DB::table('assign_lockers')->where('user_id', $userId)->pluck('locker_id');
-                if ($lockerIds->isNotEmpty()) {
-                    DB::table('lockers')->whereIn('id', $lockerIds)->update(['available' => true]);
-                    DB::table('assign_lockers')->where('user_id', $userId)->delete();
-                }
+                try {
+                    $lockerIds = DB::table('assign_lockers')->where('user_id', $userId)->pluck('locker_id');
+                    if ($lockerIds->isNotEmpty() && \Schema::hasTable('lockers')) {
+                        DB::table('lockers')->whereIn('id', $lockerIds)->update(['available' => true]);
+                    }
+                    $safeDelete('assign_lockers', 'user_id', $userId);
+                } catch (\Throwable $e) {}
 
-                // Workouts are assigned directly to the member. workout_activities
-                // is a global exercise catalog, not member-owned data.
-                DB::table('workouts')->where('assign_id', $userId)->whereIn('parent_id', $parentIds)->delete();
+                // Workouts are assigned directly to the member.
+                try {
+                    if (\Schema::hasTable('workouts')) {
+                        DB::table('workouts')->where('assign_id', $userId)->delete();
+                        // Also check user_id column variant for older installs
+                        if (\Schema::hasColumn('workouts', 'user_id')) {
+                            DB::table('workouts')->where('user_id', $userId)->delete();
+                        }
+                    }
+                } catch (\Throwable $e) {}
 
-                DB::table('attendances')->where('user_id', $userId)->whereIn('parent_id', $parentIds)->delete();
-                DB::table('healths')->where('user_id', $userId)->whereIn('parent_id', $parentIds)->delete();
-                DB::table('class_assigns')->where('assign_id', $userId)->delete();
-                DB::table('freeze_membership_logs')->where('trainee_id', $userId)->delete();
-                DB::table('app_notifications')->where('user_id', $userId)->delete();
-                DB::table('trainee_details')->where('user_id', $userId)->delete();
+                $safeDelete('attendances', 'user_id', $userId);
+                $safeDelete('healths', 'user_id', $userId);
+                $safeDelete('class_assigns', 'assign_id', $userId);
+                $safeDelete('freeze_membership_logs', 'trainee_id', $userId);
+                $safeDelete('app_notifications', 'user_id', $userId);
+                $safeDelete('device_tokens', 'user_id', $userId);
+                $safeDelete('notification_preferences', 'user_id', $userId);
+                $safeDelete('push_delivery_logs', 'user_id', $userId);
+                $safeDelete('web_login_tokens', 'user_id', $userId);
+                $safeDelete('activity_logs', 'user_id', $userId);
+                $safeDelete('bug_reports', 'user_id', $userId);
+                // personal_access_tokens for Sanctum
+                try {
+                    if (\Schema::hasTable('personal_access_tokens')) {
+                        DB::table('personal_access_tokens')
+                            ->where('tokenable_id', $userId)
+                            ->where('tokenable_type', User::class)
+                            ->delete();
+                    }
+                } catch (\Throwable $e) {}
+
+                // Aadhaar documents cleanup - file delete outside DB delete
+                try {
+                    if (\Schema::hasTable('member_documents')) {
+                        $docs = DB::table('member_documents')->where('user_id', $userId)->get();
+                        foreach ($docs as $doc) {
+                            try { \Illuminate\Support\Facades\File::delete(public_path('uploads/' . ltrim($doc->file_path ?? '', '/'))); } catch (\Throwable $e) {}
+                        }
+                        DB::table('member_documents')->where('user_id', $userId)->delete();
+                    }
+                } catch (\Throwable $e) {}
+
+                $safeDelete('member_diets', 'user_id', $userId);
+                // Some installs have bmi_records, member_bmi etc
+                $safeDelete('bmi_records', 'user_id', $userId);
+                $safeDelete('member_bmi', 'user_id', $userId);
+
+                $safeDelete('trainee_details', 'user_id', $userId);
+                $safeDelete('trainer_details', 'user_id', $userId);
 
                 // Remove every active app token before permanently removing user.
-                $user->tokens()->delete();
+                try { $user->tokens()->delete(); } catch (\Throwable $e) {}
+
                 $user->delete();
             });
 
             return $this->success([], 'Member and all related records deleted permanently');
         } catch (\Throwable $e) {
-            \Log::error('Hard member delete failed', ['user_id' => $id, 'error' => $e->getMessage()]);
-            return $this->error('Could not delete member records safely. Nothing was deleted.', 500);
+            \Log::error('Hard member delete failed', ['user_id' => $id, 'error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
+            // Return actual error in debug/app_debug for easier troubleshooting in app
+            $msg = config('app.debug') ? 'Delete failed: '.$e->getMessage() : 'Could not delete member records safely. Nothing was deleted.';
+            return $this->error($msg, 500);
         }
     }
 

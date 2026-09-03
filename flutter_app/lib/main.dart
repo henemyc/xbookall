@@ -532,7 +532,7 @@ class _SplashScreenState extends State<_SplashScreen> with SingleTickerProviderS
                 AnimatedBuilder(
                   animation: logo,
                   builder: (context, child) => Opacity(
-                    opacity: logo.value.clamp(0.0, 1.0),
+                    opacity: logo.value.clamp(0.0, 1.0).toDouble(),
                     child: Transform.translate(
                       offset: Offset(0, 22 * (1 - logo.value)),
                       child: Transform.scale(scale: 0.7 + 0.3 * logo.value, child: child),
@@ -545,7 +545,7 @@ class _SplashScreenState extends State<_SplashScreen> with SingleTickerProviderS
                 AnimatedBuilder(
                   animation: wordmark,
                   builder: (context, child) => Opacity(
-                    opacity: wordmark.value.clamp(0.0, 1.0),
+                    opacity: wordmark.value.clamp(0.0, 1.0).toDouble(),
                     child: Transform.translate(offset: Offset(0, 16 * (1 - wordmark.value)), child: child),
                   ),
                   child: Text('GymXBook', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w800, letterSpacing: -0.6)),
@@ -554,14 +554,14 @@ class _SplashScreenState extends State<_SplashScreen> with SingleTickerProviderS
                 // Tagline — fade (white)
                 AnimatedBuilder(
                   animation: tagline,
-                  builder: (context, child) => Opacity(opacity: tagline.value.clamp(0.0, 1.0), child: child),
+                  builder: (context, child) => Opacity(opacity: tagline.value.clamp(0.0, 1.0).toDouble(), child: child),
                   child: Text('Manage your gym like a pro', style: GoogleFonts.poppins(color: Colors.white.withOpacity(.9), fontSize: 12.5, fontWeight: FontWeight.w500)),
                 ),
                 const SizedBox(height: 44),
                 // White loading spinner
                 AnimatedBuilder(
                   animation: loader,
-                  builder: (context, child) => Opacity(opacity: loader.value.clamp(0.0, 1.0), child: child),
+                  builder: (context, child) => Opacity(opacity: loader.value.clamp(0.0, 1.0).toDouble(), child: child),
                   child: const SizedBox(
                     width: 24,
                     height: 24,
@@ -598,7 +598,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
   bool _forceUpdateShown = false;
   bool _isOffline = false;
   Timer? _networkTimer;
-  static const String currentAppVersion = '1.2.2';
+  static const String currentAppVersion = '1.2.5';
 
   @override
   void initState() {
@@ -1475,7 +1475,7 @@ if (_showClassesForPlan) _item(Icons.self_improvement_rounded, 'Classes', 7, con
               child: Row(children: [
                 Text('GymXBook', style: context.typo.labelSmall?.copyWith(color: t.textTertiary, letterSpacing: 0.5)),
                 const Spacer(),
-                Text('v1.2.2', style: context.typo.labelSmall?.copyWith(color: t.textTertiary)),
+                Text('v$currentAppVersion', style: context.typo.labelSmall?.copyWith(color: t.textTertiary)),
               ]),
             ),
           ],

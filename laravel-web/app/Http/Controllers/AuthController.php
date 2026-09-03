@@ -284,6 +284,22 @@ class AuthController extends BaseController
             if ($trialPlan) {
                 $updateSubscription['subscription'] = $trialPlan->id;
             }
+            // Ensure trial discount columns exist before setting them
+            try {
+                if (!Schema::hasColumn('users', 'trial_discount_used')) {
+                    Schema::table('users', function (Blueprint $table) {
+                        $table->boolean('trial_discount_used')->default(false)->after('subscription_status');
+                    });
+                }
+                if (!Schema::hasColumn('users', 'trial_offer_ends_at')) {
+                    Schema::table('users', function (Blueprint $table) {
+                        $table->timestamp('trial_offer_ends_at')->nullable()->after('trial_discount_used');
+                    });
+                }
+            } catch (\Throwable $e) {
+                \Log::warning('trial columns ensure in register failed: ' . $e->getMessage());
+            }
+
             if (Schema::hasTable('subscription_tiers') && Schema::hasColumn('users', 'subscription_tier_id')) {
                 $bronze = SubscriptionTier::where('code', 'bronze')->first();
                 if ($bronze) {
@@ -291,6 +307,26 @@ class AuthController extends BaseController
                     $updateSubscription['subscription_status'] = 'trial';
                     $updateSubscription['subscription_started_at'] = now('Asia/Kolkata');
                     $updateSubscription['subscription_ends_at'] = $trialExpiry->endOfDay();
+                    if (Schema::hasColumn('users', 'trial_offer_ends_at')) {
+                        $updateSubscription['trial_offer_ends_at'] = $trialExpiry->endOfDay();
+                    }
+                    if (Schema::hasColumn('users', 'trial_discount_used')) {
+                        $updateSubscription['trial_discount_used'] = false;
+                    }
+                }
+            } else {
+                // Even if tiers table missing, still set trial status and discount flags if columns exist
+                if (Schema::hasColumn('users', 'subscription_status')) {
+                    $updateSubscription['subscription_status'] = 'trial';
+                }
+                if (Schema::hasColumn('users', 'subscription_ends_at')) {
+                    $updateSubscription['subscription_ends_at'] = $trialExpiry->endOfDay();
+                }
+                if (Schema::hasColumn('users', 'trial_offer_ends_at')) {
+                    $updateSubscription['trial_offer_ends_at'] = $trialExpiry->endOfDay();
+                }
+                if (Schema::hasColumn('users', 'trial_discount_used')) {
+                    $updateSubscription['trial_discount_used'] = false;
                 }
             }
             $user->update($updateSubscription);

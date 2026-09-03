@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +10,7 @@ import 'package:gymxbook/core/providers/nav_provider.dart';
 import 'package:gymxbook/features/members/screens/member_detail_screen.dart';
 import 'package:gymxbook/features/members/providers/members_provider.dart';
 import 'package:gymxbook/features/members/screens/add_member_screen.dart';
+import 'package:gymxbook/features/subscription/screens/subscription_screen.dart';
 import 'package:gymxbook/core/utils/date_formatter.dart';
 
 // Dashboard member filters support Expired Members View All.
@@ -30,8 +32,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   }
 
   Future<void> _load() async {
-    // Used only for the first load. Keeping existing content visible during a
-    // pull-to-refresh avoids the old jarring switch back to generic skeletons.
     if (mounted) setState(() { loading = true; error = null; });
     try {
       final res = await ref.read(apiClientProvider).dashboard();
@@ -45,9 +45,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     try {
       final res = await ref.read(apiClientProvider).dashboard();
       if (mounted) setState(() { data = res; error = null; });
-    } catch (_) {
-      // The existing dashboard remains usable if a background refresh fails.
-    }
+    } catch (_) {}
   }
 
   String _greeting() {
@@ -63,8 +61,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     return int.tryParse(v.toString()) ?? 0;
   }
 
-  /// Bottom CTA for brand-new gyms: no plan yet → create plan; else zero
-  /// members → add first member. Returns null when no CTA is needed.
   Widget? _setupCta(Map stats) {
     final planCountRaw = stats['plans'];
     final hasPlanCount = planCountRaw != null;
@@ -76,7 +72,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         icon: Icons.card_membership_rounded,
         message: 'No membership plan created yet. Create a plan to set pricing and start adding members.',
         buttonLabel: 'Add Plan',
-        onPressed: () => ref.read(navIndexProvider.notifier).state = 6, // Memberships tab
+        onPressed: () => ref.read(navIndexProvider.notifier).state = 6,
       );
     }
     if (memberCount <= 0) {
@@ -129,13 +125,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final isBronze = tierCode == 'bronze';
 
     final name = (auth.user?['name'] ?? 'there').toString().split(' ').first;
-
-    // Brand-new gym onboarding CTAs: create a plan first, then add members.
     final setupCta = _setupCta(stats);
 
-    // CupertinoSliverRefreshControl expands above the list while dragging.
-    // Unlike the Material overlay indicator, it physically moves the complete
-    // dashboard down for the fluid, modern pull-to-refresh interaction.
     return Column(
       children: [
         Expanded(
@@ -147,7 +138,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           builder: (context, refreshState, pulledExtent, refreshTriggerPullDistance, refreshIndicatorExtent) {
             return Center(
               child: Opacity(
-                opacity: (pulledExtent / refreshTriggerPullDistance).clamp(0.0, 1.0),
+                opacity: (pulledExtent / refreshTriggerPullDistance).clamp(0.0, 1.0).toDouble(),
                 child: CupertinoActivityIndicator(color: AppTheme.brand),
               ),
             );
@@ -158,8 +149,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           sliver: SliverList(
             delegate: SliverChildListDelegate([
 
-          // ── Hero greeting card ──────────────────────────────────
-          FadeInUp(child: _heroCard(name)),
+          // ── Single Hero: regular greeting OR trial offer (not both) ──
+          FadeInUp(child: _heroCard(name, data?['trial_offer'] as Map<String, dynamic>?)),
           const SizedBox(height: 18),
 
           // ── Stats grid (row 1) ─────────────────────────────────
@@ -202,7 +193,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           ),
           const SizedBox(height: 12),
 
-          // ── Stats grid (row 2) ─────────────────────────────────
           FadeInUp(
             delayMs: 90,
             child: IntrinsicHeight(
@@ -234,20 +224,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           ),
           const SizedBox(height: 12),
 
-          // ── Revenue / Expense card ──────────────────────────────
           if (showRevenueExpenseCard) ...[
             FadeInUp(delayMs: 120, child: _financeCard(stats)),
             const SizedBox(height: 24),
           ],
 
-          // ── Quick actions ───────────────────────────────────────
           const SectionHeader('Quick Actions'),
           const SizedBox(height: 14),
           FadeInUp(delayMs: 160, child: Row(children: [
-            // FIX #2: Add Member → open AddMemberScreen directly
             _quickAction(Icons.person_add_rounded, 'Add\nMember', AppTheme.brand, () async {
               final created = await Navigator.push(context, MaterialPageRoute(builder: (_) => const AddMemberScreen()));
-              if (created == true) _load(); // Refresh dashboard after adding
+              if (created == true) _load();
             }),
             _quickAction(Icons.qr_code_2_rounded, 'Gym QR', AppTheme.info, () => ref.read(navIndexProvider.notifier).state = 12),
             _quickAction(Icons.receipt_long_rounded, 'Invoice', AppTheme.success, () => ref.read(navIndexProvider.notifier).state = 13),
@@ -256,7 +243,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           ])),
           const SizedBox(height: 24),
 
-          // ── Recent members ──────────────────────────────────────
           SectionHeader('Recent Members', action: 'View all', onAction: () => ref.read(navIndexProvider.notifier).state = 1),
           const SizedBox(height: 12),
           ...((data!['recent_members'] as List?) ?? [])
@@ -318,7 +304,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
-  Widget _heroCard(String name) {
+  // Single hero: if trial offer active (Day 3-7) show offer hero, else regular greeting hero
+  Widget _heroCard(String name, Map<String, dynamic>? trialOffer) {
+    final isTrialActive = trialOffer != null && trialOffer['is_active'] == true;
+    final secondsRemaining = trialOffer != null ? (trialOffer['seconds_remaining'] as int? ?? 0) : 0;
+
+    if (isTrialActive && secondsRemaining > 0) {
+      return _OfferHeroCard(name: name, trialOffer: trialOffer);
+    }
+
+    // Regular greeting hero - professional minimal with multi-color blobs
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
@@ -328,6 +323,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       ),
       child: Stack(children: [
         Positioned(right: -10, top: -20, child: Icon(Icons.local_fire_department_rounded, size: 120, color: AppTheme.brand.withOpacity(0.16))),
+        Positioned(left: -20, bottom: -30, child: Container(width: 100, height: 100, decoration: BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [const Color(0xFF6366F1).withOpacity(0.18), Colors.transparent])))),
         Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text('${_greeting()},', style: GoogleFonts.poppins(color: Colors.white.withOpacity(0.7), fontSize: 13.5, fontWeight: FontWeight.w500)),
           const SizedBox(height: 2),
@@ -411,7 +407,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       onTap: () async {
         if (memberId > 0) {
           final changed = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => MemberDetailScreen(memberId: memberId, memberName: m['name'] ?? '')));
-          // Refresh immediately when a member was deleted/edited.
           if (changed == true && mounted) _load();
         }
       },
@@ -463,12 +458,208 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   }
 }
 
+// ── Compact Professional Offer Hero - SAME SIZE as subscription banner ──
+// Multi-color indigo/violet/amber, minimal, animated text + seconds countdown, no Day 3-7
+class _OfferHeroCard extends ConsumerStatefulWidget {
+  final String name;
+  final Map<String, dynamic> trialOffer;
+  const _OfferHeroCard({required this.name, required this.trialOffer});
 
-/// Mirrors the real dashboard hierarchy so first paint feels intentional
-/// instead of looking like a different screen while data is loading.
+  @override
+  ConsumerState<_OfferHeroCard> createState() => _OfferHeroCardState();
+}
+
+class _OfferHeroCardState extends ConsumerState<_OfferHeroCard> with TickerProviderStateMixin {
+  late int _secondsRemaining;
+  Timer? _timer;
+  late AnimationController _pulseController;
+  late Animation<double> _pulseAnimation;
+  late AnimationController _fadeController;
+  late Animation<double> _fadeAnimation;
+  late Animation<Offset> _slideAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _secondsRemaining = widget.trialOffer['seconds_remaining'] as int? ?? 0;
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      if (_secondsRemaining <= 0) { _timer?.cancel(); return; }
+      setState(() => _secondsRemaining--);
+    });
+    _pulseController = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400))..repeat(reverse: true);
+    _pulseAnimation = Tween<double>(begin: 0.92, end: 1.08).animate(CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut));
+
+    _fadeController = AnimationController(vsync: this, duration: const Duration(milliseconds: 700));
+    _fadeAnimation = CurvedAnimation(parent: _fadeController, curve: Curves.easeOutCubic);
+    _slideAnimation = Tween<Offset>(begin: const Offset(0, 0.18), end: Offset.zero).animate(CurvedAnimation(parent: _fadeController, curve: Curves.easeOutCubic));
+    _fadeController.forward();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _pulseController.dispose();
+    _fadeController.dispose();
+    super.dispose();
+  }
+
+  String _greeting() {
+    final h = DateTime.now().hour;
+    if (h < 12) return 'Good morning';
+    if (h < 17) return 'Good afternoon';
+    return 'Good evening';
+  }
+
+  // Always include seconds
+  String _formatCountdown(int totalSeconds) {
+    if (totalSeconds <= 0) return 'Expired';
+    final d = totalSeconds ~/ 86400;
+    final h = (totalSeconds % 86400) ~/ 3600;
+    final m = (totalSeconds % 3600) ~/ 60;
+    final s = totalSeconds % 60;
+    if (d > 0) return '${d}d ${h}h ${m}m ${s}s';
+    if (h > 0) return '${h}h ${m}m ${s}s';
+    return '${m}m ${s}s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final discounts = widget.trialOffer['discounts'] as Map<String, dynamic>?;
+    final bronzeOff = discounts?['bronze'] ?? 50;
+    final silverOff = discounts?['silver'] ?? 100;
+
+    return Container(
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF0F172A), Color(0xFF312E81), Color(0xFF4338CA), Color(0xFF6366F1)],
+        ),
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: [BoxShadow(color: const Color(0xFF4338CA).withOpacity(.30), blurRadius: 20, offset: const Offset(0, 10), spreadRadius: -6)],
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          Positioned(right: -20, top: -30, child: Container(width: 120, height: 120, decoration: BoxDecoration(shape: BoxShape.circle, color: const Color(0xFFFFB020).withOpacity(0.18)))),
+          Positioned(left: -20, bottom: -20, child: Container(width: 100, height: 100, decoration: BoxDecoration(shape: BoxShape.circle, color: const Color(0xFF8B5CF6).withOpacity(0.20)))),
+          Positioned.fill(child: Opacity(opacity: 0.04, child: CustomPaint(painter: _DotPatternPainter()))),
+          // Content - compact same as subscription banner (padding 16)
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: FadeTransition(
+              opacity: _fadeAnimation,
+              child: SlideTransition(
+                position: _slideAnimation,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Top row - same as subscription banner
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(color: const Color(0xFFFFB020).withOpacity(0.18), borderRadius: BorderRadius.circular(10), border: Border.all(color: const Color(0xFFFFB020).withOpacity(0.35))),
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            ScaleTransition(scale: _pulseAnimation, child: const Icon(Icons.auto_awesome_rounded, size: 12, color: Color(0xFFFFB020))),
+                            const SizedBox(width: 5),
+                            Text('LIMITED OFFER', style: GoogleFonts.poppins(fontSize: 10, fontWeight: FontWeight.w800, color: const Color(0xFFFFB020), letterSpacing: 0.8)),
+                          ]),
+                        ),
+                        const Spacer(),
+                        // Countdown with seconds - no animation
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.10), blurRadius: 8, offset: const Offset(0, 3))]),
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            Container(width: 18, height: 18, decoration: BoxDecoration(color: const Color(0xFF0F172A), borderRadius: BorderRadius.circular(6)), child: const Icon(Icons.timer_rounded, size: 11, color: Colors.white)),
+                            const SizedBox(width: 6),
+                            Text(_formatCountdown(_secondsRemaining), style: GoogleFonts.spaceGrotesk(color: const Color(0xFF0F172A), fontSize: 12, fontWeight: FontWeight.w800)),
+                          ]),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    // Greeting with fade transition
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 500),
+                      child: Text('${_greeting()}, ${widget.name}', key: ValueKey(widget.name), style: GoogleFonts.poppins(color: Colors.white.withOpacity(0.68), fontSize: 11.5, fontWeight: FontWeight.w500, letterSpacing: 0.2)),
+                    ),
+                    const SizedBox(height: 3),
+                    // Main offer - animated
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Expanded(
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 450),
+                            transitionBuilder: (child, anim) => FadeTransition(opacity: anim, child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.25), end: Offset.zero).animate(anim), child: child)),
+                            child: RichText(
+                              key: ValueKey('$bronzeOff-$silverOff'),
+                              text: TextSpan(children: [
+                                TextSpan(text: 'Save ', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                                TextSpan(text: '₹$bronzeOff', style: GoogleFonts.spaceGrotesk(color: const Color(0xFFFFB020), fontSize: 17, fontWeight: FontWeight.w900)),
+                                TextSpan(text: ' on Bronze ', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                                TextSpan(text: '₹$silverOff', style: GoogleFonts.spaceGrotesk(color: const Color(0xFF60A5FA), fontSize: 17, fontWeight: FontWeight.w900)),
+                                TextSpan(text: ' on Silver plans', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                              ]),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        // Compact CTA - redirect to Subscription (not Plans)
+                        Pressable(
+                          radius: 12,
+                          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SubscriptionScreen())),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), boxShadow: [BoxShadow(color: Colors.white.withOpacity(0.18), blurRadius: 10, offset: const Offset(0, 4))]),
+                            child: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Text('Claim', style: GoogleFonts.poppins(color: const Color(0xFF1E1B4B), fontSize: 12, fontWeight: FontWeight.w800)),
+                              const SizedBox(width: 4),
+                              const Icon(Icons.arrow_forward_rounded, size: 13, color: Color(0xFF1E1B4B)),
+                            ]),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(children: [
+                      Icon(Icons.verified_rounded, size: 11, color: Colors.white.withOpacity(0.5)),
+                      const SizedBox(width: 5),
+                      Text('One-time only • Limited time offer', style: GoogleFonts.poppins(color: Colors.white.withOpacity(0.55), fontSize: 10.5, fontWeight: FontWeight.w500)),
+                    ]),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DotPatternPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = Colors.white;
+    const gap = 18.0;
+    const radius = 1.2;
+    for (double x = 0; x < size.width; x += gap) {
+      for (double y = 0; y < size.height; y += gap) {
+        canvas.drawCircle(Offset(x, y), radius, paint);
+      }
+    }
+  }
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// Skeleton
 class _DashboardSkeleton extends StatelessWidget {
   const _DashboardSkeleton();
-
   @override
   Widget build(BuildContext context) {
     return ListView(

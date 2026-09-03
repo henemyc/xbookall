@@ -157,9 +157,8 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
                             })),
                             const SizedBox(height: 12),
                           ],
-                          if (_documents.isNotEmpty) ...[
-                            FadeInUp(delayMs: 240, child: _documentsSection()),
-                          ],
+                          // Documents are now ONLY in More section (per request) - not shown outside
+                          // Destructive actions are kept inside the compact More sheet above.
                           // Destructive actions are kept inside the compact More sheet above.
                         ],
                       ),
@@ -799,7 +798,7 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
                 const SizedBox(height: 16),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(6),
-                  child: LinearProgressIndicator(value: progress.clamp(0.0, 1.0), minHeight: 8, backgroundColor: context.tokens.surfaceAlt, color: AppTheme.brand),
+                  child: LinearProgressIndicator(value: progress.clamp(0.0, 1.0).toDouble(), minHeight: 8, backgroundColor: context.tokens.surfaceAlt, color: AppTheme.brand),
                 ),
                 const SizedBox(height: 10),
                 Text('$pct%', style: context.typo.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
@@ -816,8 +815,8 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
 
     try {
       await ref.read(apiClientProvider).uploadMemberDocument(widget.memberId, docType, file, onProgress: (sent, total) {
-        final frac = total > 0 ? (sent / total) : 0;
-        progress = frac.clamp(0.0, 1.0);
+        final frac = total > 0 ? (sent / total) : 0.0;
+        progress = frac.clamp(0.0, 1.0).toDouble();
         setDialog?.call(() {});
       });
       progress = 1.0;
@@ -1511,10 +1510,21 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
       }
     } catch (e) {
       if (mounted) {
-        final message = e.toString().contains('Permission denied')
-            ? 'Your role does not allow deleting members. Please contact your Gym Owner.'
-            : 'Failed to delete member';
-        Toast.error(context, message);
+        String msg = 'Failed to delete member';
+        try {
+          final data = (e as dynamic).response?.data;
+          if (data is Map) {
+            msg = (data['error'] ?? data['message'] ?? msg).toString();
+          } else {
+            final txt = e.toString();
+            if (txt.contains('Permission denied')) {
+              msg = 'Your role does not allow deleting members. Please contact your Gym Owner.';
+            } else if (txt.length < 200) {
+              msg = txt;
+            }
+          }
+        } catch (_) {}
+        Toast.error(context, msg);
       }
     }
   }

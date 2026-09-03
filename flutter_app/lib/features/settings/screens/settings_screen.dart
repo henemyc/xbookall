@@ -19,7 +19,7 @@ import 'package:gymxbook/features/notifications/screens/notifications_screen.dar
 import 'package:gymxbook/features/notifications/screens/notification_preferences_screen.dart';
 
 class SettingsScreen extends ConsumerWidget {
-  static const String currentAppVersion = '1.2.2';
+  static const String currentAppVersion = '1.2.5';
 
   const SettingsScreen({super.key});
 
@@ -83,7 +83,7 @@ class SettingsScreen extends ConsumerWidget {
           ],
           const SizedBox(height: 16),
           _group(context, 'App', [
-            _item(context, Icons.info_outline_rounded, context.tokens.textSecondary, 'Version', '1.2.2', null, trailing: Text('v1.2.2', style: context.typo.bodySmall?.copyWith(color: context.tokens.textTertiary))),
+            _item(context, Icons.info_outline_rounded, context.tokens.textSecondary, 'Version', currentAppVersion, null, trailing: Text('v$currentAppVersion', style: context.typo.bodySmall?.copyWith(color: context.tokens.textTertiary))),
           ]),
           const SizedBox(height: 24),
           SizedBox(width: double.infinity, child: OutlinedButton.icon(

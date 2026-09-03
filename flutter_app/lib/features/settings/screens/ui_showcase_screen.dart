@@ -1422,7 +1422,7 @@ class _RingPainter extends CustomPainter {
     final radius = (size.width - width) / 2;
     final trackPaint = Paint()..style = PaintingStyle.stroke..strokeWidth = width..color = track..strokeCap = StrokeCap.round;
     canvas.drawCircle(center, radius, trackPaint);
-    final sweep = math.pi * 2 * value.clamp(0.0, 1.0);
+    final sweep = math.pi * 2 * value.clamp(0.0, 1.0).toDouble();
     final arcPaint = Paint()..style = PaintingStyle.stroke..strokeWidth = width..color = color..strokeCap = StrokeCap.round;
     canvas.drawArc(Rect.fromCircle(center: center, radius: radius), -math.pi / 2, sweep, false, arcPaint);
   }

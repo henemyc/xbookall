@@ -571,7 +571,7 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
                 const SizedBox(height: 16),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(6),
-                  child: LinearProgressIndicator(value: overall.clamp(0.0, 1.0), minHeight: 8, backgroundColor: context.tokens.surfaceAlt, color: AppTheme.brand),
+                  child: LinearProgressIndicator(value: overall.clamp(0.0, 1.0).toDouble(), minHeight: 8, backgroundColor: context.tokens.surfaceAlt, color: AppTheme.brand),
                 ),
                 const SizedBox(height: 10),
                 Text('$pct%', style: context.typo.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
@@ -587,7 +587,7 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
     );
 
     void update(double v, String label) {
-      overall = v.clamp(0.0, 1.0);
+      overall = v.clamp(0.0, 1.0).toDouble();
       stageLabel = label;
       setDialog?.call(() {});
     }
@@ -600,7 +600,7 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
         final base = i * per;
         update(base, docType == 'aadhaar_front' ? 'Uploading Aadhaar Front…' : 'Uploading Aadhaar Back…');
         await api.uploadMemberDocument(memberId, docType, file, onProgress: (sent, total) {
-          final frac = total > 0 ? (sent / total) : 0;
+          final frac = total > 0 ? (sent / total) : 0.0;
           update(base + frac * per, docType == 'aadhaar_front' ? 'Uploading Aadhaar Front…' : 'Uploading Aadhaar Back…');
         });
       }

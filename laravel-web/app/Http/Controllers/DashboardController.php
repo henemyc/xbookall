@@ -11,6 +11,8 @@ use App\Models\Membership;
 use App\Models\Setting;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 
 class DashboardController extends BaseController
 {
@@ -141,6 +143,9 @@ class DashboardController extends BaseController
             'auth_user_type' => $currentUser->type,
         ];
 
+        $this->ensureTrialDiscountColumns();
+        $trialOffer = $this->getTrialOffer($currentUser);
+
         return $this->success([
             'gym_info' => $gymInfo,
             'stats' => [
@@ -159,6 +164,144 @@ class DashboardController extends BaseController
             'recent_members' => $recentMembers,
             'expired_members' => $expiredMembers,
             'today_checkins' => $todayCheckins,
+            'trial_offer' => $trialOffer,
+            'subscription_status' => $currentUser->subscription_status,
+            'subscription_ends_at' => $currentUser->subscription_ends_at ? $currentUser->subscription_ends_at->toIso8601String() : null,
         ]);
+    }
+
+    private function ensureTrialDiscountColumns(): void
+    {
+        try {
+            if (!Schema::hasTable('users')) return;
+            if (!Schema::hasColumn('users', 'trial_discount_used')) {
+                Schema::table('users', function ($table) {
+                    $table->boolean('trial_discount_used')->default(false)->after('subscription_status');
+                });
+            }
+            if (!Schema::hasColumn('users', 'trial_offer_ends_at')) {
+                Schema::table('users', function ($table) {
+                    $table->timestamp('trial_offer_ends_at')->nullable()->after('trial_discount_used');
+                });
+            }
+        } catch (\Throwable $e) {
+            Log::warning('ensureTrialDiscountColumns dashboard failed: ' . $e->getMessage());
+        }
+    }
+
+    private function getTrialOffer(User $user): ?array
+    {
+        try {
+            if (Schema::hasColumn('users', 'trial_discount_used') && !empty($user->trial_discount_used)) {
+                return [
+                    'is_active' => false,
+                    'used' => true,
+                    'ends_at' => null,
+                    'starts_at' => null,
+                    'seconds_remaining' => 0,
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'already_used',
+                ];
+            }
+            $status = strtolower((string) ($user->subscription_status ?? ''));
+            if ($status !== 'trial') {
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => null,
+                    'starts_at' => null,
+                    'seconds_remaining' => 0,
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'not_in_trial',
+                ];
+            }
+            $endsAt = null;
+            if (!empty($user->trial_offer_ends_at)) {
+                $endsAt = \Carbon\Carbon::parse($user->trial_offer_ends_at);
+            } elseif (!empty($user->subscription_ends_at)) {
+                $endsAt = \Carbon\Carbon::parse($user->subscription_ends_at);
+            } elseif (!empty($user->subscription_expire_date)) {
+                $endsAt = \Carbon\Carbon::parse($user->subscription_expire_date)->endOfDay();
+            }
+            if (!$endsAt) {
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => null,
+                    'starts_at' => null,
+                    'seconds_remaining' => 0,
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'no_expiry',
+                ];
+            }
+
+            $trialStartedAt = null;
+            if (!empty($user->subscription_started_at)) {
+                $trialStartedAt = \Carbon\Carbon::parse($user->subscription_started_at);
+            } elseif (!empty($user->created_at)) {
+                $trialStartedAt = \Carbon\Carbon::parse($user->created_at);
+            } else {
+                $trialStartedAt = $endsAt->copy()->subDays(7);
+            }
+
+            $offerStartsAt = $trialStartedAt->copy()->addDays(2)->startOfDay();
+            $now = now('Asia/Kolkata');
+
+            if ($now->lt($offerStartsAt)) {
+                $secondsUntilStart = (int) $now->diffInSeconds($offerStartsAt, false);
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => $endsAt->toIso8601String(),
+                    'starts_at' => $offerStartsAt->toIso8601String(),
+                    'ends_at_human' => $endsAt->format('d-m-Y H:i:s'),
+                    'starts_at_human' => $offerStartsAt->format('d-m-Y H:i:s'),
+                    'seconds_remaining' => max(0, (int) $now->diffInSeconds($endsAt, false)),
+                    'seconds_until_start' => max(0, $secondsUntilStart),
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'not_started_yet',
+                    'visible_from_day' => 3,
+                ];
+            }
+
+            if ($now->gte($endsAt)) {
+                return [
+                    'is_active' => false,
+                    'used' => false,
+                    'ends_at' => $endsAt->toIso8601String(),
+                    'starts_at' => $offerStartsAt->toIso8601String(),
+                    'ends_at_human' => $endsAt->format('d-m-Y H:i:s'),
+                    'seconds_remaining' => 0,
+                    'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                    'reason' => 'expired',
+                ];
+            }
+
+            $secondsRemaining = (int) $now->diffInSeconds($endsAt, false);
+            return [
+                'is_active' => true,
+                'used' => false,
+                'ends_at' => $endsAt->toIso8601String(),
+                'starts_at' => $offerStartsAt->toIso8601String(),
+                'ends_at_human' => $endsAt->format('d-m-Y H:i:s'),
+                'starts_at_human' => $offerStartsAt->format('d-m-Y H:i:s'),
+                'seconds_remaining' => max(0, $secondsRemaining),
+                'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                'reason' => 'active',
+                'visible_from_day' => 3,
+                'visible_until_day' => 7,
+            ];
+        } catch (\Throwable $e) {
+            Log::warning('getTrialOffer dashboard failed: ' . $e->getMessage());
+            return [
+                'is_active' => false,
+                'used' => false,
+                'ends_at' => null,
+                'starts_at' => null,
+                'seconds_remaining' => 0,
+                'discounts' => ['bronze' => 50, 'silver' => 100, 'gold' => 0],
+                'reason' => 'error',
+            ];
+        }
     }
 }
