@@ -137,10 +137,15 @@ class SheetHandle extends StatelessWidget {
 }
 
 /// Standard rounded modal bottom sheet wrapper.
-Future<T?> showAppSheet<T>(BuildContext context, {required Widget child, bool scrollable = true}) {
+Future<T?> showAppSheet<T>(BuildContext context, {required Widget child, bool scrollable = true, double? maxHeightFactor}) {
+  final topInset = MediaQuery.of(context).padding.top;
   return showModalBottomSheet<T>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: maxHeightFactor != null,
+    constraints: maxHeightFactor != null
+        ? BoxConstraints(maxHeight: (MediaQuery.of(context).size.height - topInset) * maxHeightFactor)
+        : null,
     backgroundColor: Colors.transparent,
     builder: (ctx) => Container(
       decoration: BoxDecoration(

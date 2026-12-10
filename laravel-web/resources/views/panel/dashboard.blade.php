@@ -211,6 +211,29 @@
     @endif
 </div>
 
+@if(!empty($enquiryStats) && $canPanel('enquiries.view'))
+@php
+    $es = $enquiryStats;
+@endphp
+<div class="table-card mb-4">
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <h6 class="mb-0"><i class="bi bi-person-plus me-2" style="color: var(--primary);"></i> Enquiries &amp; follow-ups</h6>
+        <div class="d-flex gap-2">
+            @if($canPanel('enquiries.create'))<a href="{{ route('panel.enquiries.index') }}#add" class="btn btn-sm btn-primary"><i class="bi bi-plus-circle me-1"></i> Add enquiry</a>@endif
+            <a href="{{ route('panel.enquiries.index') }}" class="btn btn-sm btn-outline-secondary">View all</a>
+        </div>
+    </div>
+    <div class="row g-3 text-center">
+        <div class="col-6 col-md-2"><a href="{{ route('panel.enquiries.index', ['due' => 'overdue']) }}" class="text-decoration-none"><div class="p-3 rounded" style="background:#fef2f2"><div class="fs-3 fw-bold text-danger">{{ $es['overdue'] }}</div><div class="small text-muted fw-semibold">Overdue</div></div></a></div>
+        <div class="col-6 col-md-2"><a href="{{ route('panel.enquiries.index', ['due' => 'today']) }}" class="text-decoration-none"><div class="p-3 rounded" style="background:#fffbeb"><div class="fs-3 fw-bold" style="color:#d97706">{{ $es['due_today'] }}</div><div class="small text-muted fw-semibold">Due today</div></div></a></div>
+        <div class="col-6 col-md-2"><a href="{{ route('panel.enquiries.index') }}" class="text-decoration-none"><div class="p-3 rounded" style="background:#eff6ff"><div class="fs-3 fw-bold text-primary">{{ $es['open'] }}</div><div class="small text-muted fw-semibold">Open leads</div></div></a></div>
+        <div class="col-6 col-md-2"><a href="{{ route('panel.enquiries.index', ['priority' => 'hot']) }}" class="text-decoration-none"><div class="p-3 rounded" style="background:#fff7ed"><div class="fs-3 fw-bold" style="color:#ea580c">{{ $es['hot'] }}</div><div class="small text-muted fw-semibold">Hot</div></div></a></div>
+        <div class="col-6 col-md-2"><a href="{{ route('panel.enquiries.index', ['status' => 'trial']) }}" class="text-decoration-none"><div class="p-3 rounded" style="background:#f0fdf4"><div class="fs-3 fw-bold text-success">{{ $es['trial_active'] }}</div><div class="small text-muted fw-semibold">On trial</div></div></a></div>
+        <div class="col-6 col-md-2"><a href="{{ route('panel.enquiries.index', ['status' => 'converted']) }}" class="text-decoration-none"><div class="p-3 rounded" style="background:#ecfdf5"><div class="fs-3 fw-bold text-success">{{ $es['conversion_rate'] }}%</div><div class="small text-muted fw-semibold">Converted this month</div></div></a></div>
+    </div>
+</div>
+@endif
+
 <!-- Quick Actions -->
 @if($canPanel('members.create') || $canPanel('invoices.view') || $canPanel('attendance.view') || $canPanel('reports.view'))
 <div class="table-card mt-4 animate-fade-in" style="animation-delay: 0.6s;">

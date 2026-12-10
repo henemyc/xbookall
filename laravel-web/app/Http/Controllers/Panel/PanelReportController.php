@@ -33,7 +33,7 @@ class PanelReportController extends BaseController
         $next7Days = now('Asia/Kolkata')->addDays(7)->toDateString();
 
         // ========== KPIs ==========
-        $newMembersCount = User::where('type', 'trainee')
+        $newMembersCount = User::whereIn('type', ['trainee', 'left_member'])
             ->whereIn('parent_id', $parentIds)
             ->whereMonth('created_at', $month)
             ->whereYear('created_at', $year)
@@ -44,12 +44,49 @@ class PanelReportController extends BaseController
             ->count();
 
         $expiredCount = TraineeDetail::whereIn('parent_id', $parentIds)
+            ->where('status', '!=', TraineeDetail::STATUS_LEFT)
             ->where('membership_expiry_date', '<', $today)
             ->whereNotNull('membership_expiry_date')
             ->count();
 
         $activeCount = TraineeDetail::whereIn('parent_id', $parentIds)
+            ->where('status', '!=', TraineeDetail::STATUS_LEFT)
             ->where('membership_expiry_date', '>=', $today)
+            ->count();
+
+        // ========== New Joins vs Left (last 12 months) ==========
+        // Joins include members who later left (users.type = left_member) so
+        // history stays accurate; Left counts use trainee_details.left_at.
+        $joinLeftGraph = [];
+        for ($i = 11; $i >= 0; $i--) {
+            $date = now('Asia/Kolkata')->startOfMonth()->subMonths($i);
+            $m = (int) $date->format('m');
+            $y = (int) $date->format('Y');
+
+            $joined = User::whereIn('type', ['trainee', 'left_member'])
+                ->whereIn('parent_id', $parentIds)
+                ->whereMonth('created_at', $m)
+                ->whereYear('created_at', $y)
+                ->count();
+
+            $left = TraineeDetail::whereIn('parent_id', $parentIds)
+                ->where('status', TraineeDetail::STATUS_LEFT)
+                ->whereNotNull('left_at')
+                ->whereMonth('left_at', $m)
+                ->whereYear('left_at', $y)
+                ->count();
+
+            $joinLeftGraph[] = [
+                'label' => $date->format('M y'),
+                'joined' => $joined,
+                'left' => $left,
+            ];
+        }
+        $leftThisMonth = TraineeDetail::whereIn('parent_id', $parentIds)
+            ->where('status', TraineeDetail::STATUS_LEFT)
+            ->whereNotNull('left_at')
+            ->whereMonth('left_at', $month)
+            ->whereYear('left_at', $year)
             ->count();
 
         // ========== Income vs Expense ==========
@@ -139,6 +176,8 @@ class PanelReportController extends BaseController
             'monthlyIncome',
             'monthlyExpense',
             'incomeExpenseGraph',
+            'joinLeftGraph',
+            'leftThisMonth',
             'newMembersList',
             'upcomingPayments',
             'attendanceGraph',

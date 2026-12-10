@@ -26,6 +26,52 @@ class MembershipController extends BaseController
         return $this->success(['memberships' => $memberships]);
     }
 
+    /**
+     * GET /memberships/{id}/expiry-preview?start=YYYY-MM-DD
+     * Lets the app show "Expires 15 Dec · includes +15 days free" before saving.
+     */
+    public function expiryPreview(Request $request, int $id): JsonResponse
+    {
+        $parentIds = $this->strictMembershipParentIds($request);
+        $plan = Membership::where('id', $id)->whereIn('parent_id', $parentIds)->first();
+        if (!$plan) return $this->error('Plan not found', 404);
+
+        $start = $request->query('start') ?: now('Asia/Kolkata')->toDateString();
+        try { $start = \Carbon\Carbon::parse($start)->toDateString(); } catch (\Throwable $e) { return $this->error('Invalid start date', 422); }
+
+        $c = \App\Support\PlanExpiry::compute($start, $plan);
+        return $this->success([
+            'start_date'  => $start,
+            'expiry_date' => $c['expiry'],
+            'base_expiry' => $c['base_expiry'],
+            'bonus_days'  => $c['bonus_days'],
+            'offer_label' => $c['offer_label'],
+            'offer_text'  => $c['bonus_days'] > 0 ? $plan->offerText() : null,
+        ]);
+    }
+
+    /** Shared validation for offer fields (store + update). */
+    private function offerRules(): array
+    {
+        return [
+            'offer_bonus_days' => 'nullable|integer|min:0|max:365',
+            'offer_label'      => 'nullable|string|max:60',
+            'offer_from'       => 'nullable|date',
+            'offer_to'         => 'nullable|date|after_or_equal:offer_from',
+        ];
+    }
+
+    private function offerData(array $data): array
+    {
+        $days = (int) ($data['offer_bonus_days'] ?? 0);
+        return [
+            'offer_bonus_days' => $days,
+            'offer_label'      => $days > 0 ? (trim((string) ($data['offer_label'] ?? '')) ?: null) : null,
+            'offer_from'       => $days > 0 ? ($data['offer_from'] ?? null) : null,
+            'offer_to'         => $days > 0 ? ($data['offer_to'] ?? null) : null,
+        ];
+    }
+
     public function store(Request $request): JsonResponse
     {
         if (!$this->canPerformGymAction('plans.create')) return $this->error('Permission denied', 403);
@@ -38,7 +84,7 @@ class MembershipController extends BaseController
             'package' => 'nullable|string|max:80',
             'classes_id' => 'nullable',
             'notes' => 'nullable|string|max:2000',
-        ]);
+        ] + $this->offerRules());
 
         $title = trim($data['title']);
         $package = trim($data['package'] ?? '');
@@ -61,7 +107,7 @@ class MembershipController extends BaseController
             'classes_id' => $request->classes_id ?? '',
             'parent_id' => $pid,
             'notes' => $data['notes'] ?? '',
-        ]);
+        ] + $this->offerData($data));
 
         return $this->success([
             'id' => $membership->id,
@@ -83,7 +129,7 @@ class MembershipController extends BaseController
             'package' => 'nullable|string|max:80',
             'classes_id' => 'nullable',
             'notes' => 'nullable|string|max:2000',
-        ]);
+        ] + $this->offerRules());
 
         $title = trim($data['title']);
         $package = trim($data['package'] ?? '');
@@ -106,7 +152,7 @@ class MembershipController extends BaseController
             'amount' => $amount,
             'classes_id' => $request->classes_id ?? $membership->classes_id,
             'notes' => $data['notes'] ?? '',
-        ]);
+        ] + $this->offerData($data));
 
         return $this->success(['membership' => $membership->fresh()], 'Membership plan updated');
     }

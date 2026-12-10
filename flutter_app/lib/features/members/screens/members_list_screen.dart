@@ -1,6 +1,7 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:gymxbook/core/widgets/ui.dart';
 import '../providers/members_provider.dart';
 import 'package:gymxbook/core/utils/date_formatter.dart';
@@ -160,7 +161,8 @@ class _MembersListScreenState extends ConsumerState<MembersListScreen> {
                                             setState(() => _openingMemberId = null);
                                             ref.read(membersProvider.notifier).load(search: _searchCtrl.text, status: state.statusFilter);
                                           },
-                                    child: Row(children: [
+                                    child: Stack(clipBehavior: Clip.none, children: [
+                                    Row(children: [
                                       Pressable(
                                         radius: 18,
                                         onTap: () => _showProfilePhotoViewer(m.profilePhotoUrl ?? '', m.id),
@@ -203,6 +205,44 @@ class _MembersListScreenState extends ConsumerState<MembersListScreen> {
                                           ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2.2, color: AppTheme.brand))
                                           : Icon(Icons.chevron_right_rounded, size: 20, color: context.tokens.textTertiary),
                                     ]),
+                                    // Corner ribbon for outstanding balance — overlays the card's
+                                    // top-right corner, so the card height never changes.
+                                    if (m.isLeft)
+                                      Positioned(
+                                        top: -12,
+                                        right: -12,
+                                        child: Container(
+                                          padding: const EdgeInsets.fromLTRB(11, 5, 13, 6),
+                                          decoration: const BoxDecoration(
+                                            color: Color(0xFF6B7280),
+                                            borderRadius: BorderRadius.only(topRight: Radius.circular(22), bottomLeft: Radius.circular(14)),
+                                          ),
+                                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                            const Icon(Icons.logout_rounded, size: 11, color: Colors.white),
+                                            const SizedBox(width: 4),
+                                            Text(m.leftAt != null ? 'Left ${DateFormatter.formatDate(m.leftAt)}' : 'Left', style: GoogleFonts.poppins(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w700, letterSpacing: .2)),
+                                          ]),
+                                        ),
+                                      )
+                                    else if (m.hasDue)
+                                      Positioned(
+                                        top: -12,
+                                        right: -12,
+                                        child: Container(
+                                          padding: const EdgeInsets.fromLTRB(11, 5, 13, 6),
+                                          decoration: BoxDecoration(
+                                            gradient: const LinearGradient(colors: [Color(0xFFFF5A5F), Color(0xFFE5383B)]),
+                                            borderRadius: const BorderRadius.only(topRight: Radius.circular(22), bottomLeft: Radius.circular(14)),
+                                            boxShadow: [BoxShadow(color: const Color(0xFFE5383B).withOpacity(.28), blurRadius: 10, offset: const Offset(0, 3))],
+                                          ),
+                                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                            const Icon(Icons.schedule_rounded, size: 11, color: Colors.white),
+                                            const SizedBox(width: 4),
+                                            Text('₹${m.totalDue.toStringAsFixed(0)} due', style: GoogleFonts.poppins(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w700, letterSpacing: .2)),
+                                          ]),
+                                        ),
+                                      ),
+                                  ]),
                                   ),
                                 );
                               },
@@ -290,6 +330,7 @@ class _MembersListScreenState extends ConsumerState<MembersListScreen> {
         _filterOption('Frozen', 'frozen', Icons.ac_unit_rounded, current),
         _filterOption('Expiring in 7 Days', 'expiring_7', Icons.warning_amber_rounded, current),
         _filterOption('Expiring in 14 Days', 'expiring_14', Icons.schedule_rounded, current),
+        _filterOption('Left the Gym', 'left', Icons.logout_rounded, current),
       ]),
     ));
   }
@@ -331,6 +372,8 @@ class _MembersListScreenState extends ConsumerState<MembersListScreen> {
         return 'Expiring in 7 Days';
       case 'expiring_14':
         return 'Expiring in 14 Days';
+      case 'left':
+        return 'Left the Gym';
       default:
         return 'All Members';
     }

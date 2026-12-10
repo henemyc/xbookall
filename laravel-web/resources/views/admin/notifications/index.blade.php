@@ -20,6 +20,70 @@
         </div>
     </div>
 
+    @if(($scheduleReady ?? false) && $scheduled->isNotEmpty())
+    <!-- Scheduled broadcasts -->
+    <div class="card mb-4" style="border-radius:14px;border:1px solid #e9d5ff;">
+        <div class="card-header bg-white d-flex justify-content-between align-items-center" style="border-radius:14px 14px 0 0;">
+            <h6 class="mb-0"><i class="bi bi-clock-history me-2" style="color:#8b5cf6"></i>Scheduled Notifications</h6>
+            <span class="badge" style="background:#8b5cf6">{{ $scheduled->where('status', 'pending')->count() }} pending</span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead class="table-light">
+                    <tr><th>When (IST)</th><th>Title</th><th>Recipients</th><th>Type</th><th>Status</th><th class="text-end">Actions</th></tr>
+                </thead>
+                <tbody>
+                @foreach($scheduled as $s)
+                    <tr>
+                        <td class="text-nowrap">
+                            <div class="fw-semibold">{{ $s->scheduled_at->timezone('Asia/Kolkata')->format('d M Y') }}</div>
+                            <div class="small text-muted">{{ $s->scheduled_at->timezone('Asia/Kolkata')->format('h:i A') }} @if($s->status === 'pending')· {{ $s->scheduled_at->diffForHumans() }}@endif</div>
+                        </td>
+                        <td>
+                            <div class="fw-semibold">{{ $s->title }}</div>
+                            <div class="small text-muted text-truncate" style="max-width:320px;">{{ $s->message }}</div>
+                        </td>
+                        <td class="small">{{ $s->recipient_label }}</td>
+                        <td><span class="badge bg-{{ $s->type === 'error' ? 'danger' : ($s->type === 'warning' ? 'warning text-dark' : ($s->type === 'success' ? 'success' : 'info')) }}">{{ ucfirst($s->type) }}</span></td>
+                        <td>
+                            @if($s->status === 'pending')
+                                <span class="badge" style="background:#8b5cf6">Pending</span>
+                            @elseif($s->status === 'sent')
+                                <span class="badge bg-success">Sent · {{ $s->sent_count }} gyms</span>
+                                <div class="small text-muted">{{ $s->sent_at?->timezone('Asia/Kolkata')->format('d M, h:i A') }}</div>
+                            @elseif($s->status === 'failed')
+                                <span class="badge bg-danger" title="{{ $s->error }}">Failed</span>
+                            @elseif($s->status === 'sending')
+                                <span class="badge bg-secondary">Sending…</span>
+                            @else
+                                <span class="badge bg-secondary">Cancelled</span>
+                            @endif
+                        </td>
+                        <td class="text-end text-nowrap">
+                            @if($s->status === 'pending')
+                                <form action="{{ route('admin.notifications.scheduled.sendNow', $s->id) }}" method="POST" class="d-inline" onsubmit="return confirm('Send this notification right now?')">
+                                    @csrf
+                                    <button class="btn btn-sm btn-outline-success" title="Send now"><i class="bi bi-send"></i></button>
+                                </form>
+                                <form action="{{ route('admin.notifications.scheduled.cancel', $s->id) }}" method="POST" class="d-inline" onsubmit="return confirm('Cancel this scheduled notification?')">
+                                    @csrf
+                                    <button class="btn btn-sm btn-outline-warning" title="Cancel"><i class="bi bi-x-circle"></i></button>
+                                </form>
+                            @endif
+                            <form action="{{ route('admin.notifications.scheduled.destroy', $s->id) }}" method="POST" class="d-inline" onsubmit="return confirm('Remove from list?')">
+                                @csrf
+                                @method('DELETE')
+                                <button class="btn btn-sm btn-outline-danger" title="Remove"><i class="bi bi-trash"></i></button>
+                            </form>
+                        </td>
+                    </tr>
+                @endforeach
+                </tbody>
+            </table>
+        </div>
+    </div>
+    @endif
+
     <!-- Filters -->
     <div class="row mb-4">
         <div class="col-md-6">
@@ -90,72 +154,5 @@
     </div>
 </div>
 
-<!-- Broadcast Modal -->
-<div class="modal fade" id="broadcastModal" tabindex="-1">
-    <div class="modal-dialog">
-        <div class="modal-content">
-            <form action="{{ route('admin.notifications.broadcast') }}" method="POST">
-                @csrf
-                <div class="modal-header">
-                    <h5 class="modal-title">Broadcast Notification</h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-                </div>
-                <div class="modal-body">
-                    <div class="alert alert-info small">
-                        <i class="bi bi-info-circle me-2"></i>
-                        Leave all gyms unselected to send to every active gym. Select one or more gyms for a targeted notification.
-                    </div>
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                        <label class="form-label mb-0">Recipients</label>
-                        <div><button class="btn btn-link btn-sm p-0 me-3" type="button" id="selectAllGyms">Select All</button><button class="btn btn-link btn-sm p-0" type="button" id="clearAllGyms">Clear</button></div>
-                    </div>
-                    <select name="gym_ids[]" id="notificationGymIds" class="form-select" multiple size="7">
-                        @foreach($gyms as $gym)
-                            <option value="{{ $gym->id }}">{{ $gym->name }} — {{ $gym->email }}</option>
-                        @endforeach
-                    </select>
-                    <div class="form-text"><span id="notificationRecipientCount">All {{ $gyms->count() }}</span> active gyms will receive this notification.</div>
-                    <div class="mb-3">
-                        <label class="form-label">Title</label>
-                        <input type="text" name="title" class="form-control" required>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">Message</label>
-                        <textarea name="message" class="form-control" rows="4" required></textarea>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">Type</label>
-                        <select name="type" class="form-select">
-                            <option value="info">Info</option>
-                            <option value="success">Success</option>
-                            <option value="warning">Warning</option>
-                            <option value="error">Error</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                    <button type="submit" class="btn btn-primary">
-                        <i class="bi bi-send me-2"></i> Send to All Gyms
-                    </button>
-                </div>
-            </form>
-        </div>
-    </div>
-</div>
-
-@push('scripts')
-<script>
-const gymSelect = document.getElementById('notificationGymIds');
-const recipientCount = document.getElementById('notificationRecipientCount');
-function updateRecipientCount() {
-    if (!gymSelect || !recipientCount) return;
-    const selected = Array.from(gymSelect.selectedOptions).length;
-    recipientCount.textContent = selected ? selected : 'All {{ $gyms->count() }}';
-}
-document.getElementById('selectAllGyms')?.addEventListener('click', () => { Array.from(gymSelect.options).forEach(option => option.selected = true); updateRecipientCount(); });
-document.getElementById('clearAllGyms')?.addEventListener('click', () => { Array.from(gymSelect.options).forEach(option => option.selected = false); updateRecipientCount(); });
-gymSelect?.addEventListener('change', updateRecipientCount);
-</script>
-@endpush
+@include('admin.notifications._broadcast_modal')
 @endsection

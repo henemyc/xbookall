@@ -176,7 +176,7 @@
 <div class="row g-4 mb-4">
     <div class="col-xl-3 col-md-6">
         <div class="metric-card" style="--metric-gradient:linear-gradient(90deg,#8b5cf6,#7c3aed);--metric-bg:rgba(139,92,246,.12);--metric-color:#8b5cf6;">
-            <div class="metric-icon"><i class="bi bi-building"></i></div>
+            <div class="metric-icon"><i class="bi bi-buildings-fill"></i></div>
             <div class="metric-value">{{ number_format($stats['total_gyms']) }}</div>
             <div class="metric-label">Total Gyms</div>
         </div>
@@ -236,7 +236,7 @@
                 </div>
             </div>
 
-            <div id="gymsOnboardChart" style="min-height: 330px;"></div>
+            <div style="position:relative;height:330px;"><canvas id="gymsOnboardChart"></canvas></div>
         </div>
     </div>
     <div class="col-lg-5">
@@ -276,7 +276,7 @@
                 </div>
                 <span class="badge bg-light text-dark">{{ $acquisitionSources->sum('total') }} gyms</span>
             </div>
-            <div id="acquisitionChart" style="min-height:300px;"></div>
+            <div id="acquisitionChartWrap" style="position:relative;height:300px;"><canvas id="acquisitionChart"></canvas></div>
         </div>
     </div>
     <div class="col-lg-7">
@@ -297,7 +297,7 @@
 <div class="table-card">
     <div class="d-flex justify-content-between align-items-center mb-4">
         <div>
-            <h6 class="mb-1"><i class="bi bi-building me-2" style="color:#8b5cf6;"></i> Recent Gym Activity</h6>
+            <h6 class="mb-1"><i class="bi bi-buildings-fill"></i> Recent Gym Activity</h6>
             <div class="text-muted" style="font-size:12px;">Latest gym owners who opened the app</div>
         </div>
         <a href="{{ route('admin.gyms.index') }}" class="btn btn-sm btn-outline-primary">View All <i class="bi bi-arrow-right ms-1"></i></a>
@@ -362,12 +362,15 @@
                             @php
                                 $lastAccessAt = $gym->last_app_opened_at ?: $gym->last_login_at;
                                 $lastAccessSource = $gym->last_app_opened_at ? 'app' : ($gym->last_login_at ? 'web' : null);
+                                $lastOs = strtolower((string) ($gym->last_app_platform ?? ''));
+                                $lastOsLabel = $lastAccessSource === 'app' ? ($lastOs === 'ios' ? 'iPhone' : ($lastOs === 'android' ? 'Android' : 'app')) : $lastAccessSource;
+                                $lastOsIcon  = $lastAccessSource !== 'app' ? 'bi-globe2' : ($lastOs === 'ios' ? 'bi-apple' : ($lastOs === 'android' ? 'bi-android2' : 'bi-phone'));
                             @endphp
                             @if($lastAccessAt)
-                                <span class="last-active-pill"><i class="bi {{ $lastAccessSource === 'app' ? 'bi-phone' : 'bi-globe2' }}"></i>{{ $lastAccessAt->diffForHumans() }}</span>
+                                <span class="last-active-pill"><i class="bi {{ $lastOsIcon }}"></i>{{ $lastAccessAt->diffForHumans() }}</span>
                                 <div class="text-muted mt-1" style="font-size:11px;">
                                     {{ $lastAccessAt->format('d M Y, h:i A') }}
-                                    @if($lastAccessSource) • {{ $lastAccessSource }} @endif
+                                    @if($lastOsLabel) • {{ $lastOsLabel }} @endif
                                     @if($gym->last_app_opened_at && $gym->last_app_version) • v{{ $gym->last_app_version }} @endif
                                 </div>
                             @else
@@ -393,162 +396,5 @@
 @endsection
 
 @push('scripts')
-<script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
-<script>
-document.addEventListener('DOMContentLoaded', function () {
-    const monthlyLabels = @json($monthlyGyms->pluck('label')->values());
-    const monthlyValues = @json($monthlyGyms->pluck('count')->map(fn($v) => (int) $v)->values());
-    const dailyLabels = @json($dailyGyms->pluck('label')->values());
-    const dailyValues = @json($dailyGyms->pluck('count')->map(fn($v) => (int) $v)->values());
-
-    const acquisitionLabels = @json($acquisitionLabels);
-    const acquisitionValues = @json($acquisitionValues);
-    const acquisitionEl = document.querySelector('#acquisitionChart');
-    if (acquisitionEl && !acquisitionValues.length) {
-        acquisitionEl.innerHTML = '<div class="text-muted text-center pt-5">No acquisition data yet.</div>';
-    }
-    if (acquisitionEl && typeof ApexCharts !== 'undefined' && acquisitionValues.length) {
-        new ApexCharts(acquisitionEl, {
-            chart: { type: 'donut', height: 300, fontFamily: 'Poppins, sans-serif' },
-            series: acquisitionValues,
-            labels: acquisitionLabels,
-            colors: ['#ff6b2c', '#7c3aed', '#16c784', '#3b9eff', '#ffb020', '#ec4899', '#06b6d4', '#64748b'],
-            legend: { position: 'bottom', fontSize: '12px' },
-            dataLabels: { enabled: true, formatter: function (value) { return Math.round(value) + '%'; } },
-            plotOptions: {
-                pie: {
-                    donut: {
-                        size: '62%',
-                        labels: {
-                            show: true,
-                            total: {
-                                show: true,
-                                label: 'Gyms',
-                                formatter: function () {
-                                    return acquisitionValues.reduce((a, b) => a + b, 0);
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            tooltip: { y: { formatter: function (value) { return value + (value === 1 ? ' gym' : ' gyms'); } } }
-        }).render();
-    }
-
-    const chartEl = document.querySelector('#gymsOnboardChart');
-    if (!chartEl || typeof ApexCharts === 'undefined') return;
-
-    const baseOptions = {
-        chart: {
-            type: 'area',
-            height: 330,
-            fontFamily: 'Poppins, sans-serif',
-            toolbar: {
-                show: true,
-                tools: {
-                    download: true,
-                    selection: false,
-                    zoom: true,
-                    zoomin: true,
-                    zoomout: true,
-                    pan: false,
-                    reset: true,
-                }
-            },
-            animations: {
-                enabled: true,
-                easing: 'easeinout',
-                speed: 700,
-            },
-        },
-        series: [{ name: 'New Gyms', data: monthlyValues }],
-        xaxis: {
-            categories: monthlyLabels,
-            labels: { style: { colors: '#6b7280', fontSize: '11px', fontWeight: 600 } },
-            axisBorder: { show: false },
-            axisTicks: { show: false },
-            tooltip: { enabled: false },
-        },
-        yaxis: {
-            min: 0,
-            forceNiceScale: true,
-            labels: {
-                style: { colors: '#6b7280', fontSize: '11px', fontWeight: 600 },
-                formatter: function (val) { return Math.round(val); }
-            }
-        },
-        stroke: { curve: 'smooth', width: 4, colors: ['#7c3aed'] },
-        fill: {
-            type: 'gradient',
-            gradient: {
-                shadeIntensity: 1,
-                opacityFrom: 0.38,
-                opacityTo: 0.03,
-                stops: [0, 90, 100],
-                colorStops: [
-                    { offset: 0, color: '#8b5cf6', opacity: 0.38 },
-                    { offset: 100, color: '#8b5cf6', opacity: 0.03 },
-                ]
-            }
-        },
-        markers: {
-            size: 5,
-            strokeWidth: 3,
-            strokeColors: '#ffffff',
-            colors: ['#8b5cf6'],
-            hover: { size: 8 }
-        },
-        grid: {
-            borderColor: '#eef2f7',
-            strokeDashArray: 5,
-            padding: { left: 12, right: 18, top: 8, bottom: 6 },
-        },
-        dataLabels: {
-            enabled: true,
-            formatter: function (val) { return val > 0 ? val : ''; },
-            style: { fontSize: '11px', fontFamily: 'Space Grotesk, sans-serif', fontWeight: 800, colors: ['#111827'] },
-            background: { enabled: true, foreColor: '#111827', borderRadius: 8, padding: 4, opacity: 0.90, borderWidth: 0 },
-            offsetY: -8,
-        },
-        tooltip: {
-            enabled: true,
-            theme: 'light',
-            x: { show: true },
-            y: {
-                formatter: function (val) {
-                    return val + (val === 1 ? ' gym onboarded' : ' gyms onboarded');
-                }
-            },
-            marker: { show: true },
-        },
-        colors: ['#8b5cf6'],
-    };
-
-    const chart = new ApexCharts(chartEl, baseOptions);
-    chart.render();
-
-    document.querySelectorAll('[data-chart-range]').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-            const range = this.getAttribute('data-chart-range');
-            document.querySelectorAll('[data-chart-range]').forEach(b => b.classList.remove('active'));
-            this.classList.add('active');
-
-            const isDaily = range === 'daily';
-            chart.updateOptions({
-                series: [{ name: 'New Gyms', data: isDaily ? dailyValues : monthlyValues }],
-                xaxis: { categories: isDaily ? dailyLabels : monthlyLabels },
-                dataLabels: { enabled: !isDaily || dailyValues.filter(v => v > 0).length <= 12 },
-                tooltip: {
-                    y: {
-                        formatter: function (val) {
-                            return val + (val === 1 ? ' gym onboarded' : ' gyms onboarded');
-                        }
-                    }
-                }
-            }, true, true);
-        });
-    });
-});
-</script>
+@include('admin._dashboard_charts')
 @endpush

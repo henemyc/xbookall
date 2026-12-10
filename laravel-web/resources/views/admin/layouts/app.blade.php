@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>@yield('title', 'Dashboard') - GymXBook Admin</title>
+    @include('partials.favicon')
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css" rel="stylesheet">
     <!-- FIX #3: Changed Inter to Poppins -->
@@ -117,6 +118,22 @@
             text-decoration: none;
             position: relative;
         }
+        .sidebar .nav-link .nav-count {
+            margin-left: auto;
+            min-width: 20px;
+            height: 20px;
+            padding: 0 6px;
+            border-radius: 10px;
+            font-size: 11px;
+            font-weight: 700;
+            line-height: 20px;
+            text-align: center;
+            color: #fff;
+            background: #ef4444;
+            box-shadow: 0 0 0 2px rgba(0,0,0,0.15);
+        }
+        .sidebar .nav-link .nav-count.warn { background: #f59e0b; color: #1f2937; }
+        .sidebar .nav-link .nav-count.info { background: #8b5cf6; }
         
         .sidebar .nav-link:hover {
             color: white;
@@ -425,7 +442,7 @@
                 <div class="nav-section">Management</div>
                 <li class="nav-item">
                     <a class="nav-link {{ request()->routeIs('admin.gyms.*') ? 'active' : '' }}" href="{{ route('admin.gyms.index') }}">
-                        <i class="bi bi-building"></i> Gyms
+                        <i class="bi bi-buildings-fill"></i> Gyms
                     </a>
                 </li>
                 <li class="nav-item">
@@ -451,26 +468,57 @@
                     </a>
                 </li>
                 
+                <li class="nav-item">
+                    <a class="nav-link {{ request()->routeIs('admin.trial-funnel.*') ? 'active' : '' }}" href="{{ route('admin.trial-funnel.index') }}">
+                        <i class="bi bi-funnel"></i> Trial Funnel
+                    </a>
+                </li>
+
+                <li class="nav-item">
+                    <a class="nav-link {{ request()->routeIs('admin.expiry-repair.*') ? 'active' : '' }}" href="{{ route('admin.expiry-repair.index') }}">
+                        <i class="bi bi-bandaid"></i> Expiry Repair
+                    </a>
+                </li>
+
+                @php($sbBadges = \App\Support\AdminSidebarBadges::get())
                 <div class="nav-section">Communication</div>
                 <li class="nav-item">
-                    <a class="nav-link {{ request()->routeIs('admin.notifications.*') ? 'active' : '' }}" href="{{ route('admin.notifications.index') }}">
+                    <a class="nav-link {{ request()->routeIs('admin.notifications.*') ? 'active' : '' }}" href="{{ route('admin.notifications.index') }}" title="{{ $sbBadges['notifications'] }} unread by gyms">
                         <i class="bi bi-bell"></i> Notifications
+                        @if($sbBadges['notifications'] > 0)<span class="nav-count info">{{ $sbBadges['notifications'] > 99 ? '99+' : $sbBadges['notifications'] }}</span>@endif
                     </a>
                 </li>
                 <li class="nav-item">
-                    <a class="nav-link {{ request()->routeIs('admin.bugs.*') ? 'active' : '' }}" href="{{ route('admin.bugs.index') }}">
+                    <a class="nav-link {{ request()->routeIs('admin.bugs.*') ? 'active' : '' }}" href="{{ route('admin.bugs.index') }}" title="{{ $sbBadges['bugs'] }} open / in-progress bug reports">
                         <i class="bi bi-bug"></i> Bug Reports
+                        @if($sbBadges['bugs'] > 0)<span class="nav-count">{{ $sbBadges['bugs'] > 99 ? '99+' : $sbBadges['bugs'] }}</span>@endif
                     </a>
                 </li>
                 
                 <div class="nav-section">System</div>
                 @if(\Illuminate\Support\Facades\Route::has('admin.system-update.index'))
                 <li class="nav-item">
-                    <a class="nav-link {{ request()->routeIs('admin.system-update.*') ? 'active' : '' }}" href="{{ route('admin.system-update.index') }}">
+                    <a class="nav-link {{ request()->routeIs('admin.system-update.*') ? 'active' : '' }}" href="{{ route('admin.system-update.index') }}" title="{{ $sbBadges['system_update'] }} pending database updates">
                         <i class="bi bi-database-gear"></i> System Update
+                        @if($sbBadges['system_update'] > 0)<span class="nav-count warn">{{ $sbBadges['system_update'] }}</span>@endif
                     </a>
                 </li>
                 @endif
+                <li class="nav-item">
+                    <a class="nav-link {{ request()->routeIs('admin.branded-apps.*') ? 'active' : '' }}" href="{{ route('admin.branded-apps.index') }}">
+                        <i class="bi bi-phone-flip"></i> Branded Apps
+                    </a>
+                </li>
+                <li class="nav-item">
+                    <a class="nav-link {{ request()->routeIs('admin.banners.*') ? 'active' : '' }}" href="{{ url('/admin/banners') }}">
+                        <i class="bi bi-images"></i> Banners
+                    </a>
+                </li>
+                <li class="nav-item">
+                    <a class="nav-link {{ request()->routeIs('admin.referrals.*') ? 'active' : '' }}" href="{{ url('/admin/referrals') }}">
+                        <i class="bi bi-gift"></i> Refer &amp; Earn
+                    </a>
+                </li>
                 <li class="nav-item">
                     <a class="nav-link {{ request()->routeIs('admin.settings.*') ? 'active' : '' }}" href="{{ route('admin.settings.index') }}">
                         <i class="bi bi-gear"></i> Settings

@@ -17,6 +17,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
 
 class MemberController extends BaseController
 {
@@ -32,7 +33,9 @@ class MemberController extends BaseController
         $page = max(1, intval($request->get('page', 1)));
         $perPage = 20;
 
-        $query = User::where('type', 'trainee')
+        // status=left lists members who left the gym (type 'left_member');
+        // every other filter only ever sees current members (type 'trainee').
+        $query = User::where('type', $status === 'left' ? User::TYPE_LEFT_MEMBER : 'trainee')
             ->whereIn('parent_id', $parentIds)
             ->with(['traineeDetails.membership']);
 
@@ -69,18 +72,20 @@ class MemberController extends BaseController
 
         $total = $query->count();
 
-        $members = $query->orderBy('created_at', 'desc')
+        $members = $query->orderBy($status === 'left' ? 'updated_at' : 'created_at', 'desc')
             ->skip(($page - 1) * $perPage)
             ->take($perPage)
             ->get();
 
         $memberIds = $members->pluck('id')->toArray();
         $docRows = [];
+        $dueMap = [];
         if (!empty($memberIds)) {
             $docRows = DB::table('member_documents')
                 ->whereIn('user_id', $memberIds)
                 ->select('user_id', 'doc_type')
                 ->get();
+            $dueMap = $this->totalDueByUser($memberIds, $parentIds);
         }
         $docMap = [];
         foreach ($docRows as $row) {
@@ -89,7 +94,7 @@ class MemberController extends BaseController
             $docMap[$uid][$row->doc_type] = true;
         }
 
-        $members->each(function ($member) use ($docMap) {
+        $members->each(function ($member) use ($docMap, $dueMap) {
             $member->makeHidden(['password', 'remember_token', 'twofa_secret']);
             if ($member->traineeDetails) {
                 $member->trainee_status = $member->traineeDetails->status;
@@ -98,7 +103,12 @@ class MemberController extends BaseController
                 // Flatten member location for the Flutter members list.
                 $member->address = $member->traineeDetails->address;
                 $member->city = $member->traineeDetails->city;
+                $member->left_at = $member->traineeDetails->left_at;
+                $member->left_reason = $member->traineeDetails->left_reason;
             }
+            $member->is_left = $member->type === User::TYPE_LEFT_MEMBER;
+            // Outstanding balance across all invoices (0 when fully paid).
+            $member->total_due = round((float) ($dueMap[$member->id] ?? 0), 2);
             $docs = $docMap[$member->id] ?? [];
             $hasFront = !empty($docs['aadhaar_front']);
             $hasBack = !empty($docs['aadhaar_back']);
@@ -115,6 +125,38 @@ class MemberController extends BaseController
             'page' => $page,
             'pages' => ceil($total / $perPage),
         ]);
+    }
+
+    /**
+     * Outstanding balance per member: SUM(invoice items) - SUM(invoice payments),
+     * computed with two grouped queries (no per-member N+1). Negative values
+     * (over-payment) are clamped to 0.
+     *
+     * @return array<int,float> user_id => due
+     */
+    private function totalDueByUser(array $userIds, array $parentIds): array
+    {
+        if (empty($userIds)) return [];
+
+        $billed = DB::table('invoices')
+            ->join('invoice_items', 'invoice_items.invoice_id', '=', 'invoices.id')
+            ->whereIn('invoices.user_id', $userIds)
+            ->whereIn('invoices.parent_id', $parentIds)
+            ->groupBy('invoices.user_id')
+            ->pluck(DB::raw('SUM(invoice_items.amount) as total'), 'invoices.user_id');
+
+        $paid = DB::table('invoices')
+            ->join('invoice_payments', 'invoice_payments.invoice_id', '=', 'invoices.id')
+            ->whereIn('invoices.user_id', $userIds)
+            ->whereIn('invoices.parent_id', $parentIds)
+            ->groupBy('invoices.user_id')
+            ->pluck(DB::raw('SUM(invoice_payments.amount) as total'), 'invoices.user_id');
+
+        $out = [];
+        foreach ($billed as $uid => $total) {
+            $out[(int) $uid] = max(0, (float) $total - (float) ($paid[$uid] ?? 0));
+        }
+        return $out;
     }
 
     /**
@@ -202,9 +244,10 @@ class MemberController extends BaseController
                 throw new \Exception('Selected membership plan not found');
             }
 
-            // Calculate expiry if not provided
+            // Expiry is always derived from plan duration + active plan offer (bonus days).
             $startDate = $validated['membership_start_date'] ?? now()->toDateString();
-            $expiryDate = $validated['membership_expiry_date'] ?? $this->calculateExpiry($startDate, $membership->package ?? 'monthly');
+            $computed  = \App\Support\PlanExpiry::compute($startDate, $membership);
+            $expiryDate = $computed['expiry'];
 
             // Create TraineeDetail
             $trainee = TraineeDetail::create([
@@ -214,6 +257,7 @@ class MemberController extends BaseController
                 'membership_plan' => $membership->id,
                 'membership_start_date' => $startDate,
                 'membership_expiry_date' => $expiryDate,
+                ...\App\Support\PlanExpiry::snapshot($computed),
                 'trainer_assign' => $validated['trainer_assign'] ?? null,
                 'category' => $validated['category'] ?? null,
                 'address' => $validated['address'] ?? null,
@@ -400,6 +444,13 @@ class MemberController extends BaseController
                 \Log::info('WhatsApp welcome failed (non-blocking): ' . $e->getMessage());
             }
 
+            // Close any open enquiry with this phone (lead → member)
+            try {
+                app(\App\Services\EnquiryService::class)->autoConvertByPhone($pid, $user->phone_number, $user->id, $this->currentUser());
+            } catch (\Throwable $e) {
+                \Log::info('Enquiry auto-convert skipped: ' . $e->getMessage());
+            }
+
             // Return rich response
             $user->load('traineeDetails.membership');
 
@@ -446,11 +497,24 @@ class MemberController extends BaseController
             $user->membership_expiry_date = $user->traineeDetails->membership_expiry_date;
             $user->membership_start_date = $user->traineeDetails->membership_start_date;
             $user->plan_name = $user->traineeDetails->membership ? $user->traineeDetails->membership->title : null;
+            // Server-computed renewal start (single rule for app + web).
+            $user->renewal_start_date = \App\Support\RenewalDate::startFor($user->traineeDetails->membership_expiry_date)->toDateString();
+            // Offer snapshot applied on last purchase/renew (0 when none).
+            $user->bonus_days_applied = (int) ($user->traineeDetails->bonus_days_applied ?? 0);
+            $user->offer_label = $user->traineeDetails->offer_label ?? null;
             // Edit Member reads root keys from this response.
             $user->address = $user->traineeDetails->address;
             $user->city = $user->traineeDetails->city;
             $user->gender = $user->traineeDetails->gender;
+            $user->left_at = $user->traineeDetails->left_at;
+            $user->left_reason = $user->traineeDetails->left_reason;
+            $user->left_note = $user->traineeDetails->left_note;
         }
+        $user->is_left = $user->type === User::TYPE_LEFT_MEMBER;
+        // Mark-as-left is only offered for expired (or never-started) current members.
+        $expiry = $user->traineeDetails?->membership_expiry_date;
+        $user->can_mark_left = !$user->is_left && $user->type === 'trainee'
+            && (!$expiry || \Carbon\Carbon::parse($expiry)->endOfDay()->isPast());
 
         // === RICH DATA for Member Details screen (invoices, transactions, health, attendance) ===
         $invoices = \App\Models\Invoice::where('user_id', $id)
@@ -491,6 +555,8 @@ class MemberController extends BaseController
         $hasBack = $documents->contains(fn($d) => $d->doc_type === 'aadhaar_back');
 
         $userData = $user->toArray();
+        // Outstanding balance across ALL invoices (not just the 20 listed below).
+        $userData['total_due'] = round((float) ($this->totalDueByUser([$id], $parentIds)[$id] ?? 0), 2);
         $userData['invoices'] = $invoices;
         $userData['transactions'] = $transactions;
         $userData['health_records'] = $healthRecords;
@@ -726,6 +792,11 @@ class MemberController extends BaseController
             'membership_expiry_date' => 'nullable|date',
             'paid_amount' => 'nullable|numeric|min:0',
             'payment_method' => 'nullable|string',
+            'discount_amount' => 'nullable|numeric|min:0',
+            // Split payments (same shape as store): [{amount, payment_type}]
+            'payments' => 'nullable|array',
+            'payments.*.amount' => 'required_with:payments|numeric|min:0.01',
+            'payments.*.payment_type' => 'nullable|string|max:30',
         ]);
 
         $membership = Membership::find($validated['membership_plan']);
@@ -733,32 +804,59 @@ class MemberController extends BaseController
             return $this->error('Plan not found', 404);
         }
 
-        $previousExpiry = \Carbon\Carbon::parse($user->traineeDetails->membership_expiry_date)->startOfDay();
-        $minimumStart = $previousExpiry->copy()->addDay();
+        // Start date rule (shared with web panel + app, see App\Support\RenewalDate):
+        //   expiring / expired ≤ 1 month → day after expiry; expired > 1 month → today.
+        // The rule above only picks the DEFAULT. Owners may backdate a renewal
+        // (e.g. member paid yesterday) — the only hard floor is the day after the
+        // current expiry, so periods never overlap.
+        $defaultStart = \App\Support\RenewalDate::startFor($user->traineeDetails->membership_expiry_date);
+        $floor = \App\Support\RenewalDate::earliestFor($user->traineeDetails->membership_expiry_date);
         $requestedStart = !empty($validated['membership_start_date'])
             ? \Carbon\Carbon::parse($validated['membership_start_date'])->startOfDay()
-            : $minimumStart;
-        if ($requestedStart->lt($minimumStart)) {
-            return $this->error('Renewal start date cannot be before the day after the current membership expiry.', 422);
+            : $defaultStart;
+        if ($floor && $requestedStart->lt($floor)) {
+            return $this->error('Renewal start date cannot be before ' . $floor->format('d M Y') . ' (current plan ends ' . $floor->copy()->subDay()->format('d M Y') . ').', 422);
         }
         $start = $requestedStart->toDateString();
-        $expiry = $validated['membership_expiry_date'] ?? $this->calculateExpiry($start, $membership->package ?? 'monthly');
+        $computed = \App\Support\PlanExpiry::compute($start, $membership);
+        $expiry = $computed['expiry'];
+
+        // Discount (optional) — same rule as add-member: cannot exceed plan price.
+        $planAmount = (float) ($membership->amount ?? 0);
+        $discountAmount = round((float) ($validated['discount_amount'] ?? 0), 2);
+        if ($discountAmount > $planAmount) {
+            return $this->error('Discount cannot exceed plan amount ₹' . number_format($planAmount, 0), 422);
+        }
+        $totalAmount = max(0, $planAmount - $discountAmount);
+        // Payment parts: explicit split rows win; otherwise one row from paid_amount + payment_method.
+        $paymentRows = collect($validated['payments'] ?? [])
+            ->map(fn($p) => ['amount' => round((float) ($p['amount'] ?? 0), 2), 'payment_type' => $p['payment_type'] ?? 'cash'])
+            ->filter(fn($p) => $p['amount'] > 0)
+            ->values()
+            ->all();
+        $paid = round(array_sum(array_column($paymentRows, 'amount')), 2);
+        if ($paid <= 0) {
+            $paid = round((float) ($validated['paid_amount'] ?? 0), 2);
+            $paymentRows = $paid > 0 ? [['amount' => $paid, 'payment_type' => $validated['payment_method'] ?? 'cash']] : [];
+        }
+        if ($paid > $totalAmount) {
+            return $this->error('Paid amount cannot exceed payable amount ₹' . number_format($totalAmount, 0), 422);
+        }
 
         $user->traineeDetails->update([
             'membership_plan' => $membership->id,
             'membership_start_date' => $start,
             'membership_expiry_date' => $expiry,
             'status' => 1,
+            ...\App\Support\PlanExpiry::snapshot($computed),
         ]);
 
         // Renewal invoice must be dated today, with no due date. The invoice
-        // item is the plan price; payment can be full or partial.
-        $paid = min((float) ($validated['paid_amount'] ?? 0), (float) ($membership->amount ?? 0));
-        if ($paid > 0 || (float) ($membership->amount ?? 0) > 0) {
+        // item is the plan price (minus discount line); payment can be full or partial.
+        if ($paid > 0 || $planAmount > 0) {
             $maxInvoiceId = Invoice::whereIn('parent_id', $this->getGymParentIds())->max('invoice_id') ?? 0;
             $nextInvoiceNumber = $maxInvoiceId + 1;
-            $planAmount = (float) ($membership->amount ?? 0);
-            $status = $paid >= $planAmount && $planAmount > 0 ? 'paid' : ($paid > 0 ? 'partial' : 'unpaid');
+            $status = $paid >= $totalAmount && $totalAmount > 0 ? 'paid' : ($paid > 0 ? 'partial' : ($totalAmount == 0 ? 'paid' : 'unpaid'));
 
             $invoice = Invoice::create([
                 'invoice_id'       => $nextInvoiceNumber,
@@ -775,14 +873,26 @@ class MemberController extends BaseController
                 'type_id'     => $membership->id,
                 'title'       => ($membership->title ?? 'Membership') . ' (Renewal)',
                 'amount'      => $planAmount,
-                'description' => 'Renewal payment',
+                'description' => $computed['bonus_days'] > 0
+                    ? 'Renewal payment · ' . ($computed['offer_label'] ? $computed['offer_label'] . ': ' : '') . '+' . $computed['bonus_days'] . ' days free'
+                    : 'Renewal payment',
             ]);
 
-            if ($paid > 0) {
+            if ($discountAmount > 0) {
+                InvoiceItem::create([
+                    'invoice_id'  => $invoice->id,
+                    'type_id'     => 0,
+                    'title'       => 'Discount',
+                    'amount'      => -1 * $discountAmount,
+                    'description' => 'Discount applied on renewal',
+                ]);
+            }
+
+            foreach ($paymentRows as $row) {
                 InvoicePayment::create([
                     'invoice_id'   => $invoice->id,
-                    'amount'       => $paid,
-                    'payment_type' => $validated['payment_method'] ?? 'cash',
+                    'amount'       => $row['amount'],
+                    'payment_type' => $row['payment_type'],
                     'payment_date' => now('Asia/Kolkata')->toDateString(),
                     'parent_id'    => $pid,
                     'notes'        => 'Renewal payment',
@@ -859,16 +969,207 @@ class MemberController extends BaseController
         return $this->success([], 'Membership unfrozen');
     }
 
+    // ───────────────────────────── Member left / rejoin ─────────────────────────────
+
+    /**
+     * Mark an expired member as LEFT. Keeps all history; hides the member from
+     * every list/count/reminder; frees the phone number; disables member login.
+     */
+    public function leave(Request $request, int $id): JsonResponse
+    {
+        if (!$this->canPerformGymAction('members.edit')) {
+            return $this->error('Permission denied', 403);
+        }
+
+        $parentIds = $this->getGymParentIds();
+        $user = User::where('id', $id)->where('type', 'trainee')->whereIn('parent_id', $parentIds)->first();
+        if (!$user || !$user->traineeDetails) {
+            return $this->error('Member not found', 404);
+        }
+
+        $details = $user->traineeDetails;
+        $expiry = $details->membership_expiry_date;
+        if ($expiry && \Carbon\Carbon::parse($expiry)->endOfDay()->isFuture()) {
+            return $this->error('Only expired members can be marked as left. This membership is still active till ' . \Carbon\Carbon::parse($expiry)->format('d M Y') . '.', 422);
+        }
+
+        $reason = strtolower(trim((string) $request->input('reason', '')));
+        if ($reason !== '' && !in_array($reason, TraineeDetail::LEFT_REASONS, true)) {
+            $reason = 'other';
+        }
+        $note = trim((string) $request->input('note', ''));
+
+        DB::transaction(function () use ($user, $details, $reason, $note) {
+            $details->update([
+                'status'      => TraineeDetail::STATUS_LEFT,
+                'left_at'     => now('Asia/Kolkata'),
+                'left_reason' => $reason ?: null,
+                'left_note'   => $note !== '' ? mb_substr($note, 0, 255) : null,
+                'left_by'     => $this->currentUser()?->id,
+            ]);
+
+            $update = ['type' => User::TYPE_LEFT_MEMBER, 'is_active' => false];
+            if (Schema::hasColumn('users', 'fcm_token')) {
+                $update['fcm_token'] = null;
+            }
+            DB::table('users')->where('id', $user->id)->update($update);
+            $user->tokens()->delete();
+        });
+
+        return $this->success(['member_id' => $user->id], $user->name . ' marked as left');
+    }
+
+    /**
+     * Bulk "Mark as Left": every member whose membership expired more than
+     * {days} days ago (30 / 60 / 90 / 120). Frozen members are skipped.
+     *
+     * GET  /members/bulk-leave?days=60            → preview {count, members[]}
+     * POST /members/bulk-leave {days, reason?}    → performs, returns {count}
+     */
+    public function bulkLeave(Request $request): JsonResponse
+    {
+        if (!$this->canPerformGymAction('members.edit')) {
+            return $this->error('Permission denied', 403);
+        }
+
+        $days = (int) $request->input('days', 60);
+        if (!in_array($days, [30, 60, 90, 120, 180], true)) {
+            return $this->error('days must be one of 30, 60, 90, 120, 180', 422);
+        }
+
+        $parentIds = $this->getGymParentIds();
+        $cutoff = now('Asia/Kolkata')->subDays($days)->toDateString();
+
+        $query = TraineeDetail::whereIn('parent_id', $parentIds)
+            ->whereNotIn('status', [TraineeDetail::STATUS_FROZEN, TraineeDetail::STATUS_LEFT])
+            ->whereNotNull('membership_expiry_date')
+            ->where('membership_expiry_date', '<', $cutoff)
+            ->whereHas('user', fn ($q) => $q->where('type', 'trainee'))
+            ->with('user:id,name,phone_number');
+
+        if ($request->isMethod('get') || $request->boolean('preview')) {
+            $rows = $query->orderBy('membership_expiry_date')->get();
+            return $this->success([
+                'days'    => $days,
+                'cutoff'  => $cutoff,
+                'count'   => $rows->count(),
+                'members' => $rows->map(fn ($d) => [
+                    'id'          => $d->user_id,
+                    'name'        => $d->user?->name,
+                    'phone_number'=> $d->user?->phone_number,
+                    'expiry_date' => $d->membership_expiry_date,
+                ])->values(),
+            ]);
+        }
+
+        $reason = strtolower(trim((string) $request->input('reason', '')));
+        if ($reason !== '' && !in_array($reason, TraineeDetail::LEFT_REASONS, true)) {
+            $reason = 'other';
+        }
+        $note = 'Bulk: expired more than ' . $days . ' days';
+        $by = $this->currentUser()?->id;
+        $hasFcm = Schema::hasColumn('users', 'fcm_token');
+
+        $count = 0;
+        DB::transaction(function () use ($query, $reason, $note, $by, $hasFcm, &$count) {
+            foreach ($query->get() as $details) {
+                $details->update([
+                    'status'      => TraineeDetail::STATUS_LEFT,
+                    'left_at'     => now('Asia/Kolkata'),
+                    'left_reason' => $reason ?: null,
+                    'left_note'   => $note,
+                    'left_by'     => $by,
+                ]);
+                $update = ['type' => User::TYPE_LEFT_MEMBER, 'is_active' => false];
+                if ($hasFcm) {
+                    $update['fcm_token'] = null;
+                }
+                DB::table('users')->where('id', $details->user_id)->update($update);
+                DB::table('personal_access_tokens')
+                    ->where('tokenable_type', User::class)
+                    ->where('tokenable_id', $details->user_id)
+                    ->delete();
+                $count++;
+            }
+        });
+
+        return $this->success(['count' => $count, 'days' => $days], $count . ' member' . ($count === 1 ? '' : 's') . ' marked as left');
+    }
+
+    /**
+     * Rejoin: bring a LEFT member back as a current member with full history.
+     * Membership stays expired until the owner renews/assigns a plan.
+     * Fails if the phone number has since been given to another account.
+     */
+    public function rejoin(int $id): JsonResponse
+    {
+        if (!$this->canPerformGymAction('members.edit')) {
+            return $this->error('Permission denied', 403);
+        }
+
+        $parentIds = $this->getGymParentIds();
+        $user = User::where('id', $id)->where('type', User::TYPE_LEFT_MEMBER)->whereIn('parent_id', $parentIds)->first();
+        if (!$user || !$user->traineeDetails) {
+            return $this->error('Left member not found', 404);
+        }
+
+        $phones = app(PhoneIdentityService::class);
+        $normalized = $phones->normalize($user->phone_number);
+        if ($normalized && !$phones->isAvailable($normalized, $user->id)) {
+            return $this->error('This phone number is now used by another account. Add the member with a different number instead.', 409);
+        }
+
+        DB::transaction(function () use ($user) {
+            $user->traineeDetails->update([
+                'status'      => TraineeDetail::STATUS_EXPIRED,
+                'left_at'     => null,
+                'left_reason' => null,
+                'left_note'   => null,
+                'left_by'     => null,
+            ]);
+            DB::table('users')->where('id', $user->id)->update(['type' => 'trainee', 'is_active' => true]);
+        });
+
+        return $this->success(['member_id' => $user->id], $user->name . ' rejoined. Assign a new plan to activate the membership.');
+    }
+
+    /**
+     * Add Member phone check. Returns whether the number is free and, if a LEFT
+     * member of this gym used it before, who — so the app can offer "Rejoin".
+     */
+    public function checkPhone(Request $request): JsonResponse
+    {
+        if (!$this->canPerformGymAction('members.view')) {
+            return $this->error('Permission denied', 403);
+        }
+
+        $phones = app(PhoneIdentityService::class);
+        $normalized = $phones->normalize($request->input('phone'));
+        if ($normalized === null) {
+            return $this->error('Phone must be a valid 10-digit Indian mobile number', 400);
+        }
+
+        $available = $phones->isAvailable($normalized);
+        $left = $available ? $phones->leftMemberFor($normalized, $this->getGymParentIds()) : null;
+
+        return $this->success([
+            'phone'       => $normalized,
+            'available'   => $available,
+            'message'     => $available ? null : PhoneIdentityService::DUPLICATE_MESSAGE,
+            'left_member' => $left ? [
+                'id'          => $left->id,
+                'name'        => $left->name,
+                'left_at'     => optional($left->traineeDetails?->left_at)->toDateString(),
+                'left_reason' => $left->traineeDetails?->left_reason,
+                'plan_name'   => null,
+                'photo_url'   => $left->profile_photo_url ?? null,
+            ] : null,
+        ]);
+    }
+
+    /** @deprecated use App\Support\PlanExpiry (kept for any legacy caller; duration only, no offer). */
     private function calculateExpiry(string $startDate, string $package): string
     {
-        $start = \Carbon\Carbon::parse($startDate);
-        return match (strtolower($package)) {
-            'weekly', '1 week', '7 days' => $start->addDays(6)->toDateString(),
-            'monthly', '1 month' => $start->addMonth()->subDay()->toDateString(),
-            'quarterly', '3 months' => $start->addMonths(3)->subDay()->toDateString(),
-            'half-yearly', '6 months' => $start->addMonths(6)->subDay()->toDateString(),
-            'yearly', '12 months', '1 year' => $start->addYear()->subDay()->toDateString(),
-            default => $start->addMonth()->subDay()->toDateString(),
-        };
+        return \App\Support\PlanExpiry::base($startDate, $package)->toDateString();
     }
 }

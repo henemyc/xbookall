@@ -14,6 +14,7 @@ class _GymProfileScreenState extends ConsumerState<GymProfileScreen> {
   final phoneCtrl = TextEditingController();
   final emailCtrl = TextEditingController();
   final addressCtrl = TextEditingController();
+  final cityCtrl = TextEditingController();
   bool loading = true;
   bool saving = false;
 
@@ -41,6 +42,7 @@ class _GymProfileScreenState extends ConsumerState<GymProfileScreen> {
         phoneCtrl.text = profile['company_phone'] ?? profile['phone'] ?? '';
         emailCtrl.text = profile['company_email'] ?? profile['email'] ?? '';
         addressCtrl.text = profile['company_address'] ?? profile['address'] ?? '';
+        cityCtrl.text = (profile['company_city'] ?? '').toString();
         loading = false;
       });
     } catch (e) { setState(() => loading = false); }
@@ -54,6 +56,7 @@ class _GymProfileScreenState extends ConsumerState<GymProfileScreen> {
         'company_phone': phoneCtrl.text.trim(),
         'company_email': emailCtrl.text.trim(),
         'company_address': addressCtrl.text.trim(),
+        'company_city': cityCtrl.text.trim(),
       });
       if (mounted) Toast.success(context, 'Gym settings saved');
     } catch (e) { if (mounted) Toast.error(context, 'Failed to save'); }
@@ -78,6 +81,7 @@ class _GymProfileScreenState extends ConsumerState<GymProfileScreen> {
                 _field('Gym Email', emailCtrl, Icons.email_outlined),
                 const SizedBox(height: 16),
                 _field('Gym Address', addressCtrl, Icons.location_on_outlined, maxLines: 2),
+                _field('City', cityCtrl, Icons.location_city_rounded),
                 const SizedBox(height: 26),
                 FireButton(label: 'Save Gym Settings', loading: saving, onPressed: saving ? null : _save),
               ]),

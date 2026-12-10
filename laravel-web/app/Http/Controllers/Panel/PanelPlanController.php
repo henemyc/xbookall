@@ -47,7 +47,7 @@ class PanelPlanController extends BaseController
                 'amount' => 'required|numeric|min:0',
                 'package' => 'required|string|max:80',
                 'notes' => 'nullable|string|max:2000',
-            ]);
+            ] + $this->offerRules());
         } catch (ValidationException $e) {
             if ($isAjax) {
                 return response()->json(['success' => false, 'error' => $this->firstValidationError($e), 'errors' => $e->errors()], 422);
@@ -78,7 +78,7 @@ class PanelPlanController extends BaseController
                 'classes_id' => $request->classes_id ?? '',
                 'notes' => $data['notes'] ?? '',
                 'parent_id' => $pid,
-            ]);
+            ] + $this->offerData($data));
             DB::commit();
         } catch (\Throwable $e) {
             DB::rollBack();
@@ -116,7 +116,7 @@ class PanelPlanController extends BaseController
                 'amount' => 'required|numeric|min:0',
                 'package' => 'required|string|max:80',
                 'notes' => 'nullable|string|max:2000',
-            ]);
+            ] + $this->offerRules());
         } catch (ValidationException $e) {
             if ($isAjax) {
                 return response()->json(['success' => false, 'error' => $this->firstValidationError($e), 'errors' => $e->errors()], 422);
@@ -144,7 +144,7 @@ class PanelPlanController extends BaseController
             'package' => $package,
             'amount' => $amount,
             'notes' => $data['notes'] ?? '',
-        ]);
+        ] + $this->offerData($data));
 
         $memberCount = $plan->traineeDetails()->where('parent_id', $pid)->count();
 
@@ -194,6 +194,32 @@ class PanelPlanController extends BaseController
             'package' => $plan->package,
             'notes' => $plan->notes,
             'member_count' => $memberCount,
+            'offer_bonus_days' => (int) $plan->offer_bonus_days,
+            'offer_label' => $plan->offer_label,
+            'offer_from' => $plan->offer_from?->toDateString(),
+            'offer_to' => $plan->offer_to?->toDateString(),
+            'offer' => $plan->offer, // {bonus_days,label,from,to,active,text} | null
+        ];
+    }
+
+    private function offerRules(): array
+    {
+        return [
+            'offer_bonus_days' => 'nullable|integer|min:0|max:365',
+            'offer_label'      => 'nullable|string|max:60',
+            'offer_from'       => 'nullable|date',
+            'offer_to'         => 'nullable|date|after_or_equal:offer_from',
+        ];
+    }
+
+    private function offerData(array $data): array
+    {
+        $days = (int) ($data['offer_bonus_days'] ?? 0);
+        return [
+            'offer_bonus_days' => $days,
+            'offer_label'      => $days > 0 ? (trim((string) ($data['offer_label'] ?? '')) ?: null) : null,
+            'offer_from'       => $days > 0 ? ($data['offer_from'] ?: null) : null,
+            'offer_to'         => $days > 0 ? ($data['offer_to'] ?: null) : null,
         ];
     }
 

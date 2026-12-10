@@ -135,6 +135,7 @@ class SystemUpdateController extends BaseController
             $output[] = 'Update failed: ' . $e->getMessage();
         }
 
+        \App\Support\AdminSidebarBadges::forget();
         return redirect()
             ->route('admin.system-update.index')
             ->with($ok ? 'success' : 'error', $ok ? 'Database update completed.' : 'Database update failed.')

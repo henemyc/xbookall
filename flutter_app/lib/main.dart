@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/physics.dart';
@@ -9,6 +10,9 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:gymxbook/core/theme/app_theme.dart';
 import 'package:gymxbook/core/theme/theme_provider.dart';
+import 'package:gymxbook/features/trial/trial_provider.dart';
+import 'package:gymxbook/features/trial/widgets/plan_paused_sheet.dart';
+import 'package:gymxbook/core/api/api_client.dart' show ApiClient;
 import 'package:gymxbook/core/widgets/ui.dart';
 import 'package:gymxbook/features/auth/screens/onboarding_screen.dart';
 import 'package:gymxbook/features/dashboard/screens/dashboard_screen.dart';
@@ -22,6 +26,7 @@ import 'package:gymxbook/features/invoices/screens/invoices_list_screen.dart';
 import 'package:gymxbook/features/qr/screens/admin_qr_screen.dart';
 import 'package:gymxbook/features/qr/screens/member_scan_screen.dart';
 import 'package:gymxbook/features/notices/screens/notices_list_screen.dart';
+import 'package:gymxbook/features/enquiries/screens/enquiries_list_screen.dart';
 import 'package:gymxbook/features/notifications/screens/notifications_screen.dart';
 import 'package:gymxbook/features/notifications/providers/notifications_provider.dart';
 import 'package:gymxbook/features/settings/screens/settings_screen.dart';
@@ -32,6 +37,7 @@ import 'package:gymxbook/features/member_attendance/screens/member_attendance_sc
 import 'package:gymxbook/features/member_workout/screens/member_workout_screen.dart';
 import 'package:gymxbook/features/member_diet/screens/member_diet_screen.dart';
 import 'package:gymxbook/features/diets/screens/diet_templates_screen.dart';
+import 'package:gymxbook/features/referral/screens/refer_earn_screen.dart';
 import 'package:gymxbook/features/member_bmi/screens/member_bmi_screen.dart';
 import 'package:gymxbook/features/trainers/screens/trainers_list_screen.dart';
 import 'package:gymxbook/features/trainer_dashboard/screens/trainer_dashboard_screen.dart';
@@ -45,6 +51,7 @@ import 'package:gymxbook/features/products/screens/products_screen.dart';
 import 'package:gymxbook/features/lockers/screens/lockers_screen.dart';
 import 'package:gymxbook/features/events/screens/events_screen.dart';
 import 'package:gymxbook/core/providers/nav_provider.dart';
+import 'package:gymxbook/core/utils/app_info.dart';
 import 'package:gymxbook/core/storage/secure_storage.dart';
 import 'package:gymxbook/core/notifications/push_notification_service.dart';
 
@@ -54,6 +61,9 @@ import 'package:timezone/timezone.dart' as tz;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Read version/build from the installed package (pubspec version:) so it is
+  // never hard-coded in Dart. Must run before ApiClient is created.
+  await AppInfo.init();
   await Hive.initFlutter();
 
   // Clear restored stale login data after app reinstall before auth check runs.
@@ -594,11 +604,14 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
   bool _isAnimating = false; // suppress intermediate onPageChanged haptics
   DateTime? _lastPaused;
   DateTime? _lastSubWarning;
-  DateTime? _lastExpiredOverlay;
   bool _forceUpdateShown = false;
   bool _isOffline = false;
   Timer? _networkTimer;
-  static const String currentAppVersion = '1.2.5';
+  StreamSubscription<Map<String, dynamic>>? _pausedSub;
+  bool _pausedSheetOpen = false;
+  DateTime? _lastPausedSheet;
+  // Read at runtime from the build (pubspec.yaml `version:`).
+  String get currentAppVersion => AppInfo.version;
 
   @override
   void initState() {
@@ -610,6 +623,8 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       });
       PushNotificationService.setNotificationTapHandler(_handlePushTap);
       PushNotificationService.setForegroundMessageHandler(_handleForegroundPush);
+      // HTTP 423 (plan / trial ended) → one bottom sheet, not a long toast.
+      _pausedSub = ApiClient.planPaused.listen(_onPlanPaused);
       _checkSubscription();
       _checkForceUpdate();
       _checkNetwork();
@@ -622,6 +637,23 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
         ref.read(notificationsProvider.notifier).startPolling();
       }
     });
+  }
+
+  Future<void> _onPlanPaused(Map<String, dynamic> payload) async {
+    if (!mounted || _pausedSheetOpen) return;
+    // Several screens may fire writes together (e.g. save + send reminder);
+    // show at most one sheet per 20 s.
+    final now = DateTime.now();
+    if (_lastPausedSheet != null && now.difference(_lastPausedSheet!).inSeconds < 20) return;
+    _lastPausedSheet = now;
+    _pausedSheetOpen = true;
+    try {
+      // Use the root navigator so the sheet sits above whatever screen failed.
+      final ctx = Navigator.of(context, rootNavigator: true).context;
+      await showPlanPausedSheet(ctx, payload);
+    } finally {
+      _pausedSheetOpen = false;
+    }
   }
 
   void _startNetworkPolling() {
@@ -687,9 +719,18 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
     final interval = (auth.subscription?['interval'] ?? '').toString().toLowerCase();
     if (interval.contains('week')) return;
 
+    // Soft landing (trial AND paid): an ended plan is handled by the in-app
+    // read-only banner + server 423s — browsing always stays open. The old
+    // blocking "Subscription Expired" overlay is gone; we just make sure the
+    // phase is fresh so the banner shows up.
+    final trial = ref.read(trialProvider);
     if (expired || days < 0) {
-      _showExpiredOverlay();
-    } else if (days <= 7) {
+      if (!trial.loaded || !trial.needsAttention) ref.read(trialProvider.notifier).load();
+      return;
+    }
+    if (trial.isTrial) return; // trial gyms have their own countdown UI
+
+    if (days <= 7) {
       _showExpiryWarning(days);
     }
   }
@@ -795,70 +836,6 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
     });
   }
 
-  void _showExpiredOverlay() {
-    final now = DateTime.now();
-    if (_lastExpiredOverlay != null && now.difference(_lastExpiredOverlay!).inSeconds < 15) return;
-    _lastExpiredOverlay = now;
-    // Schedule next check
-    Future.delayed(const Duration(seconds: 15), () {
-      if (mounted) _checkSubscription();
-    });
-    Future.delayed(const Duration(milliseconds: 500), () {
-      if (!mounted) return;
-      _showExpiredDialog();
-    });
-  }
-
-  void _showExpiredDialog() {
-    final auth = ref.read(authProvider);
-    final days = auth.subscriptionDaysLeft ?? 0;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => WillPopScope(
-        onWillPop: () async => false,
-        child: Dialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Container(
-                width: 64, height: 64,
-                decoration: BoxDecoration(color: AppTheme.danger.withOpacity(0.12), shape: BoxShape.circle),
-                child: const Icon(Icons.error_outline_rounded, color: AppTheme.danger, size: 36),
-              ),
-              const SizedBox(height: 16),
-              Text('Subscription Expired', style: GoogleFonts.spaceGrotesk(fontSize: 22, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 8),
-              Text(
-                'Your plan expired ${days.abs()} ${days.abs() == 1 ? 'day' : 'days'} ago. Top-up to continue using GymXBook.',
-                textAlign: TextAlign.center,
-                style: context.typo.bodyMedium?.copyWith(color: context.tokens.textSecondary),
-              ),
-              const SizedBox(height: 24),
-              SizedBox(
-                width: double.infinity,
-                child: FireButton(
-                  label: 'Renew Subscription',
-                  icon: Icons.workspace_premium_rounded,
-                  onPressed: () {
-                    Navigator.pop(ctx);
-                    Navigator.push(context, MaterialPageRoute(builder: (_) => SubscriptionScreen()));
-                  },
-                ),
-              ),
-              const SizedBox(height: 8),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: Text('Later', style: TextStyle(color: context.tokens.textTertiary)),
-              ),
-            ]),
-          ),
-        ),
-      ),
-    );
-  }
-
   Future<void> _handleForegroundPush(Map<String, dynamic> data) async {
     try { await ref.read(notificationsProvider.notifier).load(force: true); } catch (_) {}
   }
@@ -877,6 +854,9 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       if (userType == 'admin' || userType == 'owner' || userType == 'staff') index = 10;
     } else if (route == 'my_diet' && userType == 'trainee') {
       index = 8;
+    } else if ((route == '/enquiries' || route == 'enquiries' || (data['type'] ?? '').toString() == 'enquiry_followups') &&
+        (userType == 'admin' || userType == 'owner' || userType == 'staff')) {
+      index = 17;
     }
 
     final notificationId = int.tryParse((data['notification_id'] ?? '').toString());
@@ -886,7 +866,10 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
     try { await ref.read(notificationsProvider.notifier).load(force: true); } catch (_) {}
 
     final memberOrTrainer = userType == 'trainee' || userType == 'trainer';
-    if (index != null && (memberOrTrainer || _planCanIndex(index))) {
+    final isReferral = route == '/refer-earn' || (data['type'] ?? '').toString() == 'referral';
+    if (isReferral && (userType == 'admin' || userType == 'owner') && mounted) {
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ReferEarnScreen()));
+    } else if (index != null && (memberOrTrainer || _planCanIndex(index))) {
       _goTo(index);
     } else if (mounted) {
       Toast.info(context, 'Notification opened.');
@@ -897,6 +880,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _stopNetworkPolling();
+    _pausedSub?.cancel();
     ref.read(notificationsProvider.notifier).stopPolling();
     _pageController.dispose();
     super.dispose();
@@ -917,6 +901,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       // Short switches (phone call, notification, 1-second home press) are ignored
       if (_lastPaused != null && DateTime.now().difference(_lastPaused!).inMinutes >= 5) {
         ref.read(authProvider.notifier).silentRefresh();
+        ref.read(trialProvider.notifier).load();
       }
       _lastPaused = null;
     }
@@ -964,8 +949,9 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
     SettingsScreen(),
     LockersScreen(),
     EventsScreen(),
+    EnquiriesListScreen(),
   ];
-  final _adminTitles = ['', 'Members', 'Attendance', 'Reports', 'History', 'Trainers', 'Plans', 'Classes', 'Expenses', 'Products', 'Notices', 'Notifications', 'Gym QR Code', 'Invoices', 'Settings', 'Lockers', 'Events'];
+  final _adminTitles = ['', 'Members', 'Attendance', 'Reports', 'History', 'Trainers', 'Plans', 'Classes', 'Expenses', 'Products', 'Notices', 'Notifications', 'Gym QR Code', 'Invoices', 'Settings', 'Lockers', 'Events', 'Enquiries'];
 
   // Fail closed: unknown/missing plan entitlement must never unlock paid
   // modules after an offline restore or stale local session.
@@ -1068,6 +1054,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       14: 'settings.view',
       15: 'lockers.view',
       16: 'events.view',
+      17: 'enquiries.view',
     };
     if (!_planCanIndex(index)) return false;
     final permission = permissionByIndex[index];
@@ -1098,6 +1085,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       const SettingsScreen(),
       _staffGuard('lockers.view', const LockersScreen()),
       _staffGuard('events.view', const EventsScreen()),
+      _staffGuard('enquiries.view', const EnquiriesListScreen()),
     ];
   }
 
@@ -1120,6 +1108,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       _label('STAFF AREA'),
       if (_can('dashboard.view')) _item(Icons.space_dashboard_rounded, 'Dashboard', 0, AppTheme.brand),
       if (_can('members.view')) _item(Icons.people_rounded, 'Members', 1, AppTheme.info),
+      if (_can('enquiries.view')) _item(Icons.person_search_rounded, 'Enquiries', 17, const Color(0xFFF59E0B)),
       if (_can('attendance.view')) _item(Icons.fact_check_rounded, 'Attendance', 2, AppTheme.warning),
       if (_can('trainers.view') && _showTrainersForPlan) _item(Icons.sports_martial_arts_rounded, 'Trainers', 5, AppTheme.success),
       if (_can('plans.view')) _item(Icons.card_membership_rounded, 'Plans', 6, const Color(0xFF8B5CF6)),
@@ -1152,6 +1141,9 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       _goTo(0);
       return false;
     }
+    // iOS apps must never quit themselves (App Store guideline); there is no
+    // hardware back button there anyway, so simply stay on Home.
+    if (defaultTargetPlatform == TargetPlatform.iOS) return false;
     final now = DateTime.now();
     if (_lastBackPress == null || now.difference(_lastBackPress!) > const Duration(seconds: 2)) {
       _lastBackPress = now;
@@ -1216,7 +1208,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
       },
       child: Scaffold(
         drawer: _buildDrawer(auth, isMember, isTrainer, isStaff),
-        appBar: _buildAppBar(titles, isMember, isTrainer, isStaff),
+        appBar: _buildAppBar(titles, isMember, isTrainer, isStaff, navItems),
         body: _isOffline
             ? _offlineBody()
             : SafeArea(
@@ -1252,15 +1244,20 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
     );
   }
 
-  PreferredSizeWidget _buildAppBar(List<String> titles, bool isMember, bool isTrainer, bool isStaff) {
+  PreferredSizeWidget _buildAppBar(List<String> titles, bool isMember, bool isTrainer, bool isStaff, List<_NavSpec> navItems) {
     final title = titles[_index];
+    // Pages opened from the drawer (not on the bottom nav) are swapped inside
+    // this shell, not pushed as routes. iOS has no hardware back button and no
+    // edge-swipe for them, so show an explicit back arrow that returns Home.
+    final isDeepPage = _index != 0 && !navItems.any((n) => n.index == _index);
     return AppBar(
       leading: Builder(
         builder: (ctx) => Padding(
           padding: const EdgeInsets.only(left: 12),
           child: IconButton(
-            onPressed: () => Scaffold.of(ctx).openDrawer(),
-            icon: const Icon(Icons.menu_rounded),
+            onPressed: isDeepPage ? () => _goTo(0) : () => Scaffold.of(ctx).openDrawer(),
+            tooltip: isDeepPage ? 'Back' : 'Menu',
+            icon: Icon(isDeepPage ? Icons.arrow_back_rounded : Icons.menu_rounded),
             style: IconButton.styleFrom(backgroundColor: context.tokens.surface, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))),
           ),
         ),
@@ -1444,6 +1441,7 @@ class _MainShellState extends ConsumerState<MainShell> with WidgetsBindingObserv
                         _label('MAIN'),
                         _item(Icons.space_dashboard_rounded, 'Dashboard', 0, AppTheme.brand),
                         _item(Icons.people_rounded, 'Members', 1, AppTheme.info),
+                        _item(Icons.person_search_rounded, 'Enquiries', 17, const Color(0xFFF59E0B)),
                         if (_showTrainersForPlan) _item(Icons.sports_martial_arts_rounded, 'Trainers', 5, AppTheme.success),
                         _item(Icons.fact_check_rounded, 'Attendance', 2, AppTheme.warning),
                         _item(Icons.card_membership_rounded, 'Plans', 6, const Color(0xFF8B5CF6)),
@@ -1462,6 +1460,7 @@ if (_showClassesForPlan) _item(Icons.self_improvement_rounded, 'Classes', 7, con
                         _item(Icons.notifications_none_rounded, 'Notifications', 11, const Color(0xFF6366F1)),
                         _label('OTHER'),
                         _pushItem(Icons.workspace_premium_rounded, 'Subscription', SubscriptionScreen(), AppTheme.brand),
+                        _pushItem(Icons.card_giftcard_rounded, 'Refer & Earn', const ReferEarnScreen(), const Color(0xFF8B5CF6), badge: 'NEW'),
                         _pushItem(Icons.qr_code_scanner_rounded, 'Web Login', const WebLoginScanScreen(), const Color(0xFF6366F1)),
                         _pushItem(Icons.support_agent_rounded, 'Help & Support', const HelpSupportScreen(), AppTheme.info),
                         _pushItem(Icons.bug_report_rounded, 'Report a Bug', ReportBugScreen(), AppTheme.danger),
@@ -1590,14 +1589,30 @@ if (_showClassesForPlan) _item(Icons.self_improvement_rounded, 'Classes', 7, con
   }
 
   Future<void> _openRateUs() async {
-    final marketUri = Uri.parse('market://details?id=com.gymxbook.app');
-    final webUri = Uri.parse('https://play.google.com/store/apps/details?id=com.gymxbook.app');
     Navigator.pop(context);
+    final isIOS = defaultTargetPlatform == TargetPlatform.iOS;
+
+    // iOS → App Store review page (App Store Connect id 6831729001).
+    // Android → Play Store app, falling back to the web listing.
+    final Uri storeUri;
+    final Uri webUri;
+    if (isIOS) {
+      storeUri = Uri.parse('itms-apps://itunes.apple.com/app/id6831729001?action=write-review');
+      webUri = Uri.parse('https://apps.apple.com/app/id6831729001?action=write-review');
+    } else {
+      storeUri = Uri.parse('market://details?id=com.gymxbook.app');
+      webUri = Uri.parse('https://play.google.com/store/apps/details?id=com.gymxbook.app');
+    }
+
     try {
-      final opened = await launchUrl(marketUri, mode: LaunchMode.externalApplication);
+      final opened = await launchUrl(storeUri, mode: LaunchMode.externalApplication);
       if (opened) return;
     } catch (_) {}
-    await launchUrl(webUri, mode: LaunchMode.externalApplication);
+    try {
+      await launchUrl(webUri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      if (mounted) Toast.error(context, 'Could not open the store');
+    }
   }
 
   /// Drawer item that opens an external destination such as Google Play.
@@ -1626,7 +1641,7 @@ if (_showClassesForPlan) _item(Icons.self_improvement_rounded, 'Classes', 7, con
   }
 
   /// Drawer item that pushes a standalone page instead of switching a shell tab.
-  Widget _pushItem(IconData icon, String title, Widget page, Color color) {
+  Widget _pushItem(IconData icon, String title, Widget page, Color color, {String? badge}) {
     final t = context.tokens;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
@@ -1646,6 +1661,12 @@ if (_showClassesForPlan) _item(Icons.self_improvement_rounded, 'Classes', 7, con
               Container(width: 34, height: 34, decoration: BoxDecoration(color: color.withOpacity(context.isDark ? 0.16 : 0.12), borderRadius: BorderRadius.circular(10)), child: Icon(icon, size: 18, color: color)),
               const SizedBox(width: 12),
               Expanded(child: Text(title, style: context.typo.titleSmall?.copyWith(fontSize: 13.5, fontWeight: FontWeight.w500, color: t.textSecondary))),
+              if (badge != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(gradient: AppTheme.fireGradient, borderRadius: BorderRadius.circular(20)),
+                  child: Text(badge, style: const TextStyle(color: Colors.white, fontSize: 9.5, fontWeight: FontWeight.w800, letterSpacing: 0.4)),
+                ),
             ]),
           ),
         ),

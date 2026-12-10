@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\BaseController;
 use App\Models\User;
+use App\Models\BrandedApp;
 use App\Models\Subscription;
 use App\Models\SubscriptionOrder;
 use App\Models\SubscriptionTier;
@@ -47,32 +48,85 @@ class GymController extends BaseController
      */
     public function index(Request $request)
     {
-        $search = $request->get('search', '');
+        $search = trim((string) $request->get('search', ''));
         $status = $request->get('status', '');
+        $perPage = (int) $request->get('per_page', 20);
+        if (!in_array($perPage, [10, 20, 50, 100], true)) {
+            $perPage = 20;
+        }
 
         $query = User::where('type', 'admin')
             ->with(['subscriptionPlan', 'subscriptionTier', 'subscriptionPrice']);
 
-        if ($search) {
-            $query->where(function ($q) use ($search) {
+        if ($search !== '') {
+            // Also match the gym business name stored in settings (company_name)
+            $matchingOwnerIds = Setting::where('name', 'company_name')
+                ->where('value', 'like', "%{$search}%")
+                ->pluck('parent_id')->all();
+
+            $query->where(function ($q) use ($search, $matchingOwnerIds) {
                 $q->where('name', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%");
+                  ->orWhere('email', 'like', "%{$search}%")
+                  ->orWhere('phone_number', 'like', "%{$search}%");
+                if (ctype_digit($search)) {
+                    $q->orWhere('id', (int) $search);
+                }
+                if (!empty($matchingOwnerIds)) {
+                    $q->orWhereIn('id', $matchingOwnerIds);
+                }
             });
         }
 
+        // Effective status:
+        //   inactive = account disabled
+        //   expired  = account enabled but subscription end date is in the past
+        //   active   = account enabled and subscription not expired (or no expiry)
+        $todayStart = now('Asia/Kolkata')->startOfDay();
+        $expiredWhere = function ($q) use ($todayStart) {
+            $q->where(function ($e) use ($todayStart) {
+                $e->whereNotNull('subscription_ends_at')->where('subscription_ends_at', '<', $todayStart);
+            })->orWhere(function ($e) use ($todayStart) {
+                $e->whereNull('subscription_ends_at')
+                  ->whereNotNull('subscription_expire_date')
+                  ->where('subscription_expire_date', '<', $todayStart->toDateString());
+            });
+        };
+
         if ($status === 'active') {
-            $query->where('is_active', true);
+            $query->where('is_active', true)->whereNot($expiredWhere);
         } elseif ($status === 'inactive') {
             $query->where('is_active', false);
+        } elseif ($status === 'expired') {
+            $query->where('is_active', true)->where($expiredWhere);
         }
 
-        $gyms = $query->orderBy('created_at', 'desc')->paginate(20);
-        $gyms->getCollection()->transform(function ($gym) {
+        $gyms = $query->orderBy('created_at', 'desc')->paginate($perPage)->withQueryString();
+        $gyms->getCollection()->transform(function ($gym) use ($todayStart) {
             $gym->business_name = Setting::getValue('company_name', $gym->id, $gym->name);
+            $expiry = $gym->subscription_ends_at ?: $gym->subscription_expire_date;
+            $gym->is_expired = $expiry ? Carbon::parse($expiry)->endOfDay()->lt($todayStart) : false;
+            $gym->effective_status = !$gym->is_active ? 'inactive' : ($gym->is_expired ? 'expired' : 'active');
             return $gym;
         });
 
-        return view('admin.gyms.index', compact('gyms', 'search', 'status'));
+        // Counts for the filter buttons
+        $base = User::where('type', 'admin');
+        $counts = [
+            'all' => (clone $base)->count(),
+            'active' => (clone $base)->where('is_active', true)->whereNot($expiredWhere)->count(),
+            'expired' => (clone $base)->where('is_active', true)->where($expiredWhere)->count(),
+            'inactive' => (clone $base)->where('is_active', false)->count(),
+        ];
+
+        if ($request->ajax() || $request->boolean('partial')) {
+            return response()->json([
+                'success' => true,
+                'html' => view('admin.gyms._table', compact('gyms', 'search', 'status'))->render(),
+                'counts' => $counts,
+            ]);
+        }
+
+        return view('admin.gyms.index', compact('gyms', 'search', 'status', 'perPage', 'counts'));
     }
 
     /**
@@ -93,6 +147,7 @@ class GymController extends BaseController
         $gymEmail = Setting::getValue('company_email', $id, $gym->email);
         $gymAddress = Setting::getValue('company_address', $id, '');
 
+        SubscriptionOrder::expireStaleLinks((int) $id);
         $orders = SubscriptionOrder::where('parent_id', $id)
             ->with(['plan', 'tier', 'tierPrice'])
             ->orderBy('created_at', 'desc')
@@ -111,11 +166,36 @@ class GymController extends BaseController
                 ->get();
         }
 
+        // Custom branded apps this gym can be assigned to (see Admin → Branded Apps)
+        $brandedApps = BrandedApp::tableReady() ? BrandedApp::orderBy('name')->get() : collect();
+        $brandedAppsReady = BrandedApp::tableReady() && Schema::hasColumn('users', 'branded_app_id');
+
         return view('admin.gyms.show', compact(
             'gym', 'memberCount', 'trainerCount',
             'gymName', 'gymPhone', 'gymEmail', 'gymAddress', 'orders',
-            'invoiceCount', 'attendanceCount', 'expenseCount', 'plans', 'tiers'
+            'invoiceCount', 'attendanceCount', 'expenseCount', 'plans', 'tiers',
+            'brandedApps', 'brandedAppsReady'
         ));
+    }
+
+    /**
+     * Assign / unassign this gym owner to a custom branded app so their
+     * (already delivered) app receives the branded update config.
+     */
+    public function updateBrandedApp(Request $request, int $id)
+    {
+        $gym = User::where('id', $id)->where('type', 'admin')->firstOrFail();
+        $data = $request->validate([
+            'branded_app_id' => 'nullable|integer|exists:branded_apps,id',
+        ]);
+        if (!Schema::hasColumn('users', 'branded_app_id')) {
+            return back()->with('error', 'users.branded_app_id column missing. Run migrations / System Update first.');
+        }
+        $gym->forceFill(['branded_app_id' => $data['branded_app_id'] ?: null])->save();
+        $label = $gym->branded_app_id ? BrandedApp::find($gym->branded_app_id)?->name : null;
+        return redirect()->route('admin.gyms.show', $id)->with('success', $label
+            ? "Gym linked to branded app \"{$label}\". Their app will now get that app's update version & link."
+            : 'Gym unlinked from branded app. It will use the default GymXBook update settings.');
     }
 
     /**
@@ -363,9 +443,9 @@ class GymController extends BaseController
     private function legacyIntervalMonths(string $interval): int
     {
         $interval = strtolower(trim($interval));
+        if (str_contains($interval, 'half') || str_contains($interval, '6')) return 6; // before 'year'
         if (str_contains($interval, 'year') || str_contains($interval, 'annual') || str_contains($interval, '12')) return 12;
         if (str_contains($interval, 'quarter') || str_contains($interval, '3')) return 3;
-        if (str_contains($interval, 'half') || str_contains($interval, '6')) return 6;
         return 1;
     }
 

@@ -12,6 +12,10 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware) {
+        // Shared-hosting MySQL "Too many connections" → auto-retry safe requests
+        // (runs first so it also wraps auth/token lookups).
+        $middleware->prepend(\App\Http\Middleware\RetryOnDatabaseBusy::class);
+
         // Sanctum for API authentication
         $middleware->api(prepend: [
             \Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class,
@@ -35,6 +39,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'maintenance' => \App\Http\Middleware\PlatformMaintenanceMiddleware::class,
             'staff.permission' => \App\Http\Middleware\CheckStaffPermission::class,
             'auth' => \App\Http\Middleware\Authenticate::class,
+            'trial.gate' => \App\Http\Middleware\TrialGate::class,
         ]);
 
         // CSRF exclusions

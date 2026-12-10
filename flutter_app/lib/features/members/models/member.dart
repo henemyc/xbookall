@@ -17,12 +17,17 @@ class Member {
   final String? address;
   final String? city;
   final String? gender;
-  final int traineeStatus; // 1=active, 2=expired, 3=frozen
+  final int traineeStatus; // 1=active, 2=expired, 3=frozen, 4=left
+  /// Set when the member left the gym (type 'left_member' on the server).
+  final String? leftAt;
+  final String? leftReason;
   final bool hasAadhaar;
   final bool hasAadhaarFront;
   final bool hasAadhaarBack;
   final bool hasAadhaarComplete;
   final int documentsCount;
+  /// Outstanding balance across all invoices (server-computed).
+  final double totalDue;
 
   Member({
     required this.id,
@@ -40,12 +45,17 @@ class Member {
     this.city,
     this.gender,
     this.traineeStatus = 1,
+    this.leftAt,
+    this.leftReason,
     this.hasAadhaar = false,
     this.hasAadhaarFront = false,
     this.hasAadhaarBack = false,
     this.hasAadhaarComplete = false,
     this.documentsCount = 0,
+    this.totalDue = 0,
   });
+
+  bool get hasDue => totalDue > 0;
 
   factory Member.fromJson(Map<String, dynamic> json) {
     bool toBool(dynamic v) {
@@ -70,11 +80,14 @@ class Member {
       city: json['city']?.toString(),
       gender: json['gender'],
       traineeStatus: int.tryParse(json['trainee_status']?.toString() ?? '1') ?? 1,
+      leftAt: json['left_at']?.toString(),
+      leftReason: json['left_reason']?.toString(),
       hasAadhaar: toBool(json['has_aadhaar']),
       hasAadhaarFront: toBool(json['has_aadhaar_front']),
       hasAadhaarBack: toBool(json['has_aadhaar_back']),
       hasAadhaarComplete: toBool(json['has_aadhaar_complete']),
       documentsCount: int.tryParse(json['documents_count']?.toString() ?? '0') ?? 0,
+      totalDue: double.tryParse(json['total_due']?.toString() ?? '0') ?? 0,
     );
   }
 
@@ -86,6 +99,17 @@ class Member {
   bool get isExpiredRecently => daysLeft < 0 && daysLeft >= -3;
   bool get isExpired => daysLeft < 0;
   bool get isFrozen => traineeStatus == 3;
+  bool get isLeft => traineeStatus == 4 || type == 'left_member';
+
+  static const leftReasonLabels = {
+    'relocated': 'Relocated / moved city',
+    'other_gym': 'Joined another gym',
+    'health': 'Health reasons',
+    'financial': 'Financial reasons',
+    'no_time': 'No time',
+    'other': 'Other',
+  };
+  String? get leftReasonLabel => leftReason == null ? null : (leftReasonLabels[leftReason] ?? leftReason);
 
   /// Human-friendly membership timing for the Gym Admin member list.
   String get membershipTimingLabel {
@@ -102,6 +126,7 @@ class Member {
 
   /// Returns status label + color for badges
   String get statusLabel {
+    if (isLeft) return 'LEFT';
     if (isFrozen) return 'FROZEN';
     if (!isActive) return 'INACTIVE';
     if (isExpired) return 'EXPIRED';
@@ -110,6 +135,7 @@ class Member {
   }
 
   Color get statusColor {
+    if (isLeft) return const Color(0xFF6B7280);
     if (isFrozen) return AppTheme.info;
     if (!isActive) return AppTheme.danger;
     if (isExpired) return AppTheme.danger;

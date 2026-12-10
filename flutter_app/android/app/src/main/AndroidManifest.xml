@@ -1,5 +1,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- screenOrientation="portrait" implicitly REQUIRES a portrait screen, which
+         hides the app from some tablets / desktop / XR devices on Play. Declare the
+         features as optional so every device can install (the app still locks to
+         portrait at runtime). -->
+    <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
+    <uses-feature android:name="android.hardware.screen.landscape" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
     <application
         android:label="GymXBook"
         android:name="${applicationName}"

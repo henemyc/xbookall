@@ -265,6 +265,7 @@ class BugReportController extends BaseController
             }
         }
 
+        \App\Support\AdminSidebarBadges::forget();
         return redirect()->route('admin.bugs.show', $report->id)
             ->with('success', 'Bug report updated. User has been notified.');
     }
@@ -278,6 +279,7 @@ class BugReportController extends BaseController
         ]);
 
         $reports = BugReport::whereIn('id', $data['ids'])->get();
+        \App\Support\AdminSidebarBadges::forget();
         if ($data['action'] === 'delete') {
             BugReport::whereIn('id', $reports->pluck('id'))->delete();
             return redirect()->route('admin.bugs.index')->with('success', $reports->count() . ' bug reports deleted');

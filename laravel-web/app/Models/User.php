@@ -20,6 +20,9 @@ class User extends Authenticatable
         'profile',
         'acquisition_source',
         'acquisition_detail',
+        'referral_code',
+        'referred_by_user_id',
+        'pending_credit_days',
         'lang',
         'subscription',
         'subscription_tier_id',
@@ -29,6 +32,7 @@ class User extends Authenticatable
         'subscription_ends_at',
         'subscription_expire_date',
         'parent_id',
+        'branded_app_id',
         'staff_role_id',
         'is_active',
         'api_token',
@@ -137,9 +141,21 @@ class User extends Authenticatable
 
     // ── Scopes ────────────────────────────────────────────────────
 
+    /**
+     * A member who left the gym. Stored as a distinct type so every query that
+     * selects type = 'trainee' (counts, lists, reminders, login) excludes them
+     * without changes; rejoin sets the type back to 'trainee'.
+     */
+    public const TYPE_LEFT_MEMBER = 'left_member';
+
     public function scopeTrainees($query)
     {
         return $query->where('type', 'trainee');
+    }
+
+    public function scopeLeftMembers($query)
+    {
+        return $query->where('type', self::TYPE_LEFT_MEMBER);
     }
 
     public function scopeTrainers($query)

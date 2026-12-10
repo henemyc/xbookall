@@ -95,9 +95,14 @@
                         <input type="url" name="company_website" id="gymWebsite" class="form-control" value="{{ $gymProfile['company_website'] }}" placeholder="https://yourgym.com">
                     </div>
 
-                    <div class="col-12">
+                    <div class="col-md-8">
                         <label class="form-label">Address</label>
                         <textarea name="company_address" id="gymAddress" class="form-control" rows="2" placeholder="123 Fitness Street, City, State">{{ $gymProfile['company_address'] }}</textarea>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">City</label>
+                        <input type="text" name="company_city" class="form-control" value="{{ $gymProfile['company_city'] ?? '' }}" placeholder="e.g. Lucknow">
+                        <div class="form-text">Used to prefill City when adding members.</div>
                     </div>
                 </div>
 

@@ -16,6 +16,7 @@ import 'package:gymxbook/features/invoices/models/invoice.dart';
 import 'package:gymxbook/features/invoices/screens/invoice_detail_screen.dart';
 import 'package:gymxbook/features/diets/screens/assign_member_diet_screen.dart';
 import 'package:gymxbook/features/diets/screens/member_diet_detail_screen.dart';
+import 'package:gymxbook/features/memberships/plan_offer_utils.dart';
 
 // Repaired: removed duplicated trailing Dart fragment.
 class MemberDetailScreen extends ConsumerStatefulWidget {
@@ -84,6 +85,22 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
   }
 
   String get _phone => (member?['phone_number'] ?? '').toString().trim();
+
+  /// Outstanding balance across all invoices — server-computed (`total_due`),
+  /// with a fallback summing the invoices in the response for older servers.
+  double get _totalDue {
+    final v = double.tryParse('${member?['total_due'] ?? ''}');
+    if (v != null) return v < 0 ? 0 : v;
+    double due = 0;
+    for (final inv in (member?['invoices'] is List ? member!['invoices'] as List : const [])) {
+      if (inv is! Map) continue;
+      double total = 0, paid = 0;
+      for (final it in (inv['items'] is List ? inv['items'] as List : const [])) { total += double.tryParse('${(it as Map)['amount'] ?? 0}') ?? 0; }
+      for (final p in (inv['payments'] is List ? inv['payments'] as List : const [])) { paid += double.tryParse('${(p as Map)['amount'] ?? 0}') ?? 0; }
+      due += total - paid;
+    }
+    return due < 0 ? 0 : due;
+  }
   List get _classes => (member!['assigned_classes'] as List?) ?? const [];
   List get _health => (member!['health_records'] as List?) ?? const [];
   List get _attendance => (member!['attendance_history'] as List?) ?? const [];
@@ -116,7 +133,8 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
                         children: [
                           FadeInUp(child: _header()),
                           const SizedBox(height: 14),
-                          FadeInUp(delayMs: 60, child: _actions()),
+                          // Left members: history stays visible, but the only action is Rejoin.
+                          FadeInUp(delayMs: 60, child: _isLeft ? _leftBanner() : _actions()),
                           const SizedBox(height: 16),
                           // Only show sections that actually have data.
                           if (_invoices.isNotEmpty) ...[
@@ -291,13 +309,40 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
             const SizedBox(height: 2),
             Text(_phone.isEmpty ? 'Member profile' : _phone, style: GoogleFonts.poppins(color: Colors.white60, fontSize: 11.5)),
           ])),
-          _heroPill(frozen ? Icons.ac_unit_rounded : Icons.verified_rounded, frozen ? 'Frozen' : 'Active', frozen ? AppTheme.info : AppTheme.success),
+          Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            _heroPill(frozen ? Icons.ac_unit_rounded : Icons.verified_rounded, frozen ? 'Frozen' : 'Active', frozen ? AppTheme.info : AppTheme.success),
+            if (_totalDue > 0) ...[
+              const SizedBox(height: 6),
+              _heroPill(Icons.currency_rupee_rounded, 'Due ₹${_totalDue.toStringAsFixed(0)}', AppTheme.danger),
+            ],
+          ]),
         ]),
         const SizedBox(height: 16),
         Row(children: [
           Text(planName, style: GoogleFonts.poppins(color: AppTheme.brandAmber, fontSize: 12.5, fontWeight: FontWeight.w700)),
+          if (ref.watch(permissionProvider).can('members.edit')) ...[
+            const SizedBox(width: 6),
+            GestureDetector(
+              onTap: _showEditMembershipSheet,
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(color: Colors.white.withOpacity(.10), borderRadius: BorderRadius.circular(7)),
+                child: const Icon(Icons.edit_rounded, size: 12, color: Colors.white70),
+              ),
+            ),
+          ],
           const Spacer(),
           if (expiryRaw.isNotEmpty) Text('Expires ${DateFormatter.formatDate(expiryRaw)}', style: GoogleFonts.poppins(color: Colors.white60, fontSize: 11)),
+          if ((int.tryParse('${member!['bonus_days_applied'] ?? 0}') ?? 0) > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.card_giftcard_rounded, size: 12, color: Color(0xFFFFB38A)),
+                const SizedBox(width: 4),
+                Text('${member!['offer_label'] != null && '${member!['offer_label']}'.isNotEmpty ? '${member!['offer_label']} · ' : ''}+${member!['bonus_days_applied']} days free',
+                    style: GoogleFonts.poppins(color: const Color(0xFFFFB38A), fontSize: 11, fontWeight: FontWeight.w600)),
+              ]),
+            ),
         ]),
         const SizedBox(height: 8),
         ClipRRect(borderRadius: BorderRadius.circular(6), child: LinearProgressIndicator(value: remaining, minHeight: 8, backgroundColor: Colors.white.withOpacity(.12), color: _planBarColor(daysLeft, remaining, frozen))),
@@ -484,9 +529,136 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
     }
   }
 
+  // ── Member left / rejoin ──────────────────────────────────────────
+  bool get _isLeft => member?['is_left'] == true || member?['type'] == 'left_member';
+  bool get _canMarkLeft => member?['can_mark_left'] == true;
+
+  static const _leftReasons = {
+    'relocated': 'Relocated / moved city',
+    'other_gym': 'Joined another gym',
+    'health': 'Health reasons',
+    'financial': 'Financial reasons',
+    'no_time': 'No time',
+    'other': 'Other',
+  };
+
+  Widget _leftBanner() {
+    final t = context.tokens;
+    final reason = _leftReasons[member?['left_reason']] ?? 'No reason recorded';
+    final note = (member?['left_note'] ?? '').toString();
+    final permissions = ref.read(permissionProvider);
+    return SurfaceCard(
+      padding: const EdgeInsets.all(16),
+      radius: 20,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          const IconBadge(Icons.logout_rounded, color: Color(0xFF6B7280)),
+          const SizedBox(width: 12),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Left the gym', style: context.typo.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+            Text('on ${DateFormatter.formatDate(member?['left_at']?.toString())} · $reason${note.isNotEmpty ? ' · $note' : ''}', style: context.typo.bodySmall?.copyWith(color: t.textSecondary)),
+          ])),
+        ]),
+        const SizedBox(height: 10),
+        Text('Hidden from member counts, lists and reminders. Phone number is free for a new member. All history below is kept.', style: context.typo.bodySmall?.copyWith(color: t.textTertiary, height: 1.4)),
+        if (permissions.can('members.edit')) ...[
+          const SizedBox(height: 14),
+          FireButton(label: 'Rejoin member', icon: Icons.replay_rounded, onPressed: _rejoin),
+        ],
+      ]),
+    );
+  }
+
+  Future<void> _rejoin() async {
+    final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Rejoin member?'),
+      content: Text('${widget.memberName} will appear in Members again (as expired) with all previous history. You can then assign a new plan with Renew.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Rejoin')),
+      ],
+    ));
+    if (ok != true) return;
+    try {
+      final res = await ref.read(apiClientProvider).rejoinMember(widget.memberId);
+      if (!mounted) return;
+      Toast.success(context, (res['message'] ?? 'Member rejoined').toString());
+      _load();
+    } catch (e) {
+      if (mounted) Toast.error(context, _apiError(e, 'Could not rejoin member'));
+    }
+  }
+
+  void _showMarkLeftSheet() {
+    String? reason;
+    final noteCtrl = TextEditingController();
+    var busy = false;
+    showAppSheet(context, child: StatefulBuilder(builder: (ctx, setSheet) {
+      final bottom = MediaQuery.of(ctx).viewInsets.bottom;
+      return SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(20, 8, 20, 20 + bottom),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [const IconBadge(Icons.logout_rounded, color: Color(0xFF6B7280)), const SizedBox(width: 12), Expanded(child: Text('Mark as Left', style: ctx.typo.titleLarge))]),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(color: ctx.tokens.surfaceAlt, borderRadius: BorderRadius.circular(14)),
+            child: Text(
+              '• Removed from member counts, lists, reports and renewal reminders\n'
+              '• Payments, attendance and invoices are kept (Filter → Left the Gym)\n'
+              '• Phone ${member?['phone_number'] ?? ''} becomes free for a new member\n'
+              '• Member app login disabled · You can Rejoin anytime',
+              style: ctx.typo.bodySmall?.copyWith(height: 1.5, color: ctx.tokens.textSecondary),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text('Reason (optional)', style: ctx.typo.labelMedium?.copyWith(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 8, children: _leftReasons.entries.map((e) => ChoiceChip(
+            label: Text(e.value),
+            selected: reason == e.key,
+            onSelected: (_) => setSheet(() => reason = reason == e.key ? null : e.key),
+          )).toList()),
+          const SizedBox(height: 14),
+          TextField(controller: noteCtrl, maxLength: 255, decoration: const InputDecoration(labelText: 'Note (optional)', hintText: 'e.g. Moved to Delhi for job', counterText: '')),
+          const SizedBox(height: 18),
+          FireButton(
+            label: busy ? 'Saving…' : 'Mark as Left',
+            icon: Icons.logout_rounded,
+            loading: busy,
+            gradient: const LinearGradient(colors: [Color(0xFF6B7280), Color(0xFF4B5563)]),
+            onPressed: busy ? null : () async {
+              setSheet(() => busy = true);
+              try {
+                final res = await ref.read(apiClientProvider).markMemberLeft(widget.memberId, reason: reason, note: noteCtrl.text.trim());
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (!mounted) return;
+                Toast.success(context, (res['message'] ?? 'Marked as left').toString());
+                _load();
+              } catch (e) {
+                setSheet(() => busy = false);
+                if (ctx.mounted) Toast.error(ctx, _apiError(e, 'Could not mark as left'));
+              }
+            },
+          ),
+        ]),
+      );
+    }));
+  }
+
+  String _apiError(Object e, String fallback) {
+    try {
+      final data = (e as dynamic).response?.data;
+      if (data is Map) return (data['error'] ?? data['message'] ?? fallback).toString();
+    } catch (_) {}
+    return fallback;
+  }
+
   void _showMemberMore(bool frozen, dynamic permissions) {
     showAppSheet(context, child: Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 24), child: Column(mainAxisSize: MainAxisSize.min, children: [
       Text('Member Actions', style: context.typo.titleLarge), const SizedBox(height: 12),
+      if (permissions.can('members.edit') && _canMarkLeft) ListTile(leading: const Icon(Icons.logout_rounded, color: Color(0xFF6B7280)), title: const Text('Mark as Left'), subtitle: const Text('Member stopped coming · keeps history, frees phone', style: TextStyle(fontSize: 11.5)), onTap: () { Navigator.pop(context); _showMarkLeftSheet(); }),
+      if (permissions.can('members.edit')) ListTile(leading: const Icon(Icons.card_membership_rounded, color: AppTheme.brand), title: const Text('Edit Membership'), subtitle: const Text('Correct plan, start or expiry date', style: TextStyle(fontSize: 11.5)), onTap: () { Navigator.pop(context); _showEditMembershipSheet(); }),
       if (permissions.can('members.freeze')) ListTile(leading: Icon(frozen ? Icons.play_circle_rounded : Icons.ac_unit_rounded), title: Text(frozen ? 'Unfreeze Membership' : 'Freeze Membership'), onTap: () { Navigator.pop(context); _showFreezeSheet(); }),
       ListTile(leading: const Icon(Icons.lock_outline_rounded, color: Color(0xFF10B981)), title: const Text('Assign Locker'), onTap: () { Navigator.pop(context); _showAssignLockerSheet(); }),
       if (permissions.can('members.edit')) ListTile(leading: const Icon(Icons.badge_rounded, color: Color(0xFF6366F1)), title: const Text('Documents (Aadhaar)'), onTap: () { Navigator.pop(context); _showDocumentsSheet(); }),
@@ -1109,16 +1281,47 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
 
   // ── Renew (logic preserved) ───────────────────────────────────────
   void _showRenewSheet() {
-    final paidCtrl = TextEditingController();
+    final discountCtrl = TextEditingController();
+    bool discountIsPercent = false;
     String? selectedPlan;
+    // Payment UI mirrors Add Member: Cash | UPI | Split (2+ parts, distinct methods).
+    const methods = <(String, String)>[('cash', 'Cash'), ('upi', 'UPI'), ('card', 'Card'), ('online', 'Online')];
+    String payMode = 'cash';
+    final List<TextEditingController> partCtrls = [TextEditingController()];
+    final List<String> partMethods = ['cash'];
+    bool submitting = false;
+    // Renewal start rule (same as web + API):
+    //   expiring / expired ≤ 1 month → day after current expiry
+    //   expired > 1 month (or no expiry) → today
+    // The server sends `renewal_start_date`; the local math is only a fallback.
     final oldExpiry = DateTime.tryParse((member?['membership_expiry_date'] ?? '').toString());
-    final minimumRenewalStart = (oldExpiry ?? DateTime.now()).add(const Duration(days: 1));
-    DateTime? start = minimumRenewalStart;
-    DateTime? expiry = minimumRenewalStart.add(const Duration(days: 30));
+    final today = DateTime.now();
+    final todayDate = DateTime(today.year, today.month, today.day);
+    DateTime minimumRenewalStart;
+    final serverStart = DateTime.tryParse((member?['renewal_start_date'] ?? '').toString());
+    if (serverStart != null) {
+      minimumRenewalStart = DateTime(serverStart.year, serverStart.month, serverStart.day);
+    } else if (oldExpiry == null) {
+      minimumRenewalStart = todayDate;
+    } else {
+      final expiryDate = DateTime(oldExpiry.year, oldExpiry.month, oldExpiry.day);
+      final oneMonthAgo = DateTime(todayDate.year, todayDate.month - 1, todayDate.day);
+      minimumRenewalStart = expiryDate.isBefore(oneMonthAgo) ? todayDate : expiryDate.add(const Duration(days: 1));
+    }
+    DateTime start = minimumRenewalStart;
+    // Picker floor: owners may BACKDATE a renewal (member paid yesterday) down to
+    // the day after the current expiry, so periods never overlap. No expiry → open.
+    final DateTime earliestStart = oldExpiry != null
+        ? DateTime(oldExpiry.year, oldExpiry.month, oldExpiry.day).add(const Duration(days: 1))
+        : DateTime(2020);
+    DateTime? expiry; // derived from plan; not user-editable
     List plans = [];
     bool loadingPlans = true;
 
-    showAppSheet(context, child: StatefulBuilder(builder: (ctx, setSheet) {
+    String ymd(DateTime d) => "${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}";
+    String pretty(DateTime d) => DateFormatter.formatDate(ymd(d));
+
+    showAppSheet(context, maxHeightFactor: 0.92, child: StatefulBuilder(builder: (ctx, setSheet) {
       if (loadingPlans) {
         Future.microtask(() async {
           try {
@@ -1127,60 +1330,316 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
           } catch (_) { setSheet(() => loadingPlans = false); }
         });
       }
-      // Auto expiry from the selected plan's package (1/3/12 months).
-      void recalc() {
-        if (selectedPlan == null || start == null) return;
-        Map? plan;
-        try { plan = plans.firstWhere((p) => p['id'].toString() == selectedPlan); } catch (_) { plan = null; }
-        if (plan == null) return;
-        final months = _planMonths(plan);
-        if (months <= 0) return;
-        var y = start!.year; var m = start!.month + months;
-        while (m > 12) { m -= 12; y += 1; }
-        expiry = DateTime(y, m, start!.day).subtract(const Duration(days: 1));
+
+      Map? currentPlan() {
+        if (selectedPlan == null) return null;
+        try { return plans.firstWhere((p) => p['id'].toString() == selectedPlan) as Map; } catch (_) { return null; }
       }
-      return SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
-        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [IconBadge(Icons.autorenew_rounded, color: AppTheme.brand), const SizedBox(width: 12), Text('Renew Membership', style: context.typo.titleLarge)]),
-          const SizedBox(height: 18),
-          loadingPlans
-              ? const Center(child: Padding(padding: EdgeInsets.all(20), child: CircularProgressIndicator()))
-              : DropdownButtonFormField<String>(
-                  value: selectedPlan,
-                  decoration: const InputDecoration(labelText: 'New Plan*'),
-                  items: plans.map((p) => DropdownMenuItem<String>(value: p['id'].toString(), child: Text("${p['title']} - ₹${p['amount']}"))).toList(),
-                  onChanged: (v) => setSheet(() { selectedPlan = v; recalc(); }),
-                ),
-          const SizedBox(height: 8),
-          Text('Renewal starts from ${DateFormatter.formatDate("${minimumRenewalStart.year}-${minimumRenewalStart.month.toString().padLeft(2, '0')}-${minimumRenewalStart.day.toString().padLeft(2, '0')}")}.', style: context.typo.bodySmall?.copyWith(color: AppTheme.info)),
-          const SizedBox(height: 12),
-          Row(children: [
-            Expanded(child: _dateField(ctx, 'Start Date', start!, (d) => setSheet(() { start = d; recalc(); }), minimumRenewalStart)),
-            const SizedBox(width: 12),
-            Expanded(child: _dateField(ctx, 'Expiry Date', expiry!, (d) => setSheet(() => expiry = d), DateTime(2020))),
+
+      // Auto expiry from the selected plan's package (1/3/12 months) + active plan offer bonus days.
+      void recalc() {
+        final plan = currentPlan();
+        if (plan == null) { expiry = null; return; }
+        final bonus = PlanOfferUtils.activeBonusDays(plan);
+        final months = _planMonths(plan);
+        if (months <= 0) { expiry = start.add(Duration(days: 6 + bonus)); return; }
+        var y = start.year; var m = start.month + months;
+        while (m > 12) { m -= 12; y += 1; }
+        final lastDay = DateTime(y, m + 1, 0).day;
+        expiry = DateTime(y, m, start.day > lastDay ? lastDay : start.day).subtract(const Duration(days: 1)).add(Duration(days: bonus));
+      }
+      final activeOfferText = PlanOfferUtils.activeOfferText(currentPlan());
+
+      final planAmount = double.tryParse((currentPlan()?['amount'] ?? '0').toString()) ?? 0;
+      final discountInput = double.tryParse(discountCtrl.text.trim()) ?? 0;
+      final discount = discountIsPercent
+          ? double.parse((planAmount * discountInput.clamp(0, 100) / 100).toStringAsFixed(2))
+          : discountInput;
+      final payable = (planAmount - discount).clamp(0, double.infinity).toDouble();
+      double partAmt(int i) => double.tryParse(partCtrls[i].text.trim()) ?? 0;
+      final paid = List.generate(partCtrls.length, partAmt).fold<double>(0, (a, b) => a + b);
+      final due = (payable - paid).clamp(0, double.infinity).toDouble();
+      final t = ctx.tokens;
+      String fmtAmt(double v) => v.toStringAsFixed(v.truncateToDouble() == v ? 0 : 2);
+
+      String? firstUnused({int? except}) {
+        final used = <String>{for (var i = 0; i < partMethods.length; i++) if (i != except) partMethods[i]};
+        for (final m in methods) { if (!used.contains(m.$1)) return m.$1; }
+        return null;
+      }
+
+      void setPayMode(String mode) {
+        setSheet(() {
+          payMode = mode;
+          if (mode == 'split') {
+            final seen = <String>{};
+            for (var i = 0; i < partMethods.length; i++) {
+              if (!seen.add(partMethods[i])) partMethods[i] = firstUnused(except: i) ?? partMethods[i];
+              seen.add(partMethods[i]);
+            }
+            while (partCtrls.length < 2) {
+              final m = firstUnused();
+              if (m == null) break;
+              partCtrls.add(TextEditingController());
+              partMethods.add(m);
+            }
+          } else {
+            final total = paid;
+            while (partCtrls.length > 1) { partCtrls.removeLast().dispose(); partMethods.removeLast(); }
+            partMethods[0] = mode;
+            if (total > 0) partCtrls[0].text = fmtAmt(total);
+          }
+        });
+      }
+
+      Widget payModeChip(String mode, String label, IconData icon) {
+        final sel = payMode == mode;
+        return Expanded(
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () => setPayMode(mode),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              decoration: BoxDecoration(
+                color: sel ? AppTheme.success.withOpacity(0.12) : t.surfaceAlt,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: sel ? AppTheme.success : t.border, width: sel ? 1.5 : 1),
+              ),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(icon, size: 20, color: sel ? AppTheme.success : t.textTertiary),
+                const SizedBox(height: 4),
+                Text(label, style: ctx.typo.labelMedium?.copyWith(fontWeight: FontWeight.w700, color: sel ? AppTheme.success : t.textSecondary)),
+              ]),
+            ),
+          ),
+        );
+      }
+
+      Widget discountUnitToggle() {
+        Widget seg(String label, bool pct) {
+          final sel = discountIsPercent == pct;
+          return GestureDetector(
+            onTap: () => setSheet(() => discountIsPercent = pct),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 150),
+              width: 34, height: 30, alignment: Alignment.center,
+              decoration: BoxDecoration(color: sel ? AppTheme.brand : Colors.transparent, borderRadius: BorderRadius.circular(9)),
+              child: Text(label, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: sel ? Colors.white : t.textTertiary)),
+            ),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: Container(
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(color: t.surfaceAlt, borderRadius: BorderRadius.circular(12), border: Border.all(color: t.border)),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [seg('₹', false), seg('%', true)]),
+          ),
+        );
+      }
+
+      Widget partRow(int i) {
+        final usedElsewhere = <String>{for (var j = 0; j < partMethods.length; j++) if (j != i) partMethods[j]};
+        final items = methods.where((m) => !usedElsewhere.contains(m.$1)).map((m) => DropdownMenuItem(value: m.$1, child: Text(m.$2))).toList();
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Row(children: [
+            Expanded(flex: 5, child: TextField(controller: partCtrls[i], decoration: InputDecoration(labelText: 'Part ${i + 1}', prefixText: '₹ '), keyboardType: TextInputType.number, onChanged: (_) => setSheet(() {}))),
+            const SizedBox(width: 8),
+            Expanded(flex: 5, child: DropdownButtonFormField<String>(value: partMethods[i], isExpanded: true, decoration: const InputDecoration(labelText: 'Method'), items: items, onChanged: (v) => setSheet(() => partMethods[i] = v ?? partMethods[i]))),
+            IconButton(
+              onPressed: partCtrls.length <= 2 ? null : () => setSheet(() { partCtrls.removeAt(i).dispose(); partMethods.removeAt(i); }),
+              icon: const Icon(Icons.close_rounded), color: AppTheme.danger,
+            ),
           ]),
-          const SizedBox(height: 12),
-          TextField(controller: paidCtrl, decoration: const InputDecoration(labelText: 'Paid Amount', prefixText: '₹ '), keyboardType: TextInputType.number),
-          const SizedBox(height: 20),
-          FireButton(label: 'Renew Membership', onPressed: () async {
-            if (selectedPlan == null) { Toast.error(ctx, 'Select plan'); return; }
-            try {
-              // Laravel REST: POST /v1/members/{id}/renew
-              await ref.read(apiClientProvider).renewMember(widget.memberId, {
-                'membership_plan': int.tryParse(selectedPlan!),
-                'membership_start_date': "${start!.year}-${start!.month.toString().padLeft(2, '0')}-${start!.day.toString().padLeft(2, '0')}",
-                'membership_expiry_date': "${expiry!.year}-${expiry!.month.toString().padLeft(2, '0')}-${expiry!.day.toString().padLeft(2, '0')}",
-                'paid_amount': double.tryParse(paidCtrl.text) ?? 0,
-                'payment_method': 'cash',
-              });
-              if (mounted) Navigator.pop(ctx);
-              _load();
-              if (mounted) Toast.success(context, 'Membership renewed');
-            } catch (e) { Toast.error(ctx, 'Failed to renew'); }
-          }),
+        );
+      }
+
+      // Compact, single-line date tile (no wrapping in half-width columns).
+      Widget dateTile(String label, DateTime? d, {VoidCallback? onTap, bool locked = false}) => InkWell(
+        onTap: onTap,
+        child: InputDecorator(
+          decoration: InputDecoration(labelText: label, isDense: true, suffixIcon: locked ? const Icon(Icons.lock_outline_rounded, size: 16) : null, suffixIconConstraints: const BoxConstraints(minWidth: 24, minHeight: 0)),
+          child: FittedBox(
+            fit: BoxFit.scaleDown, alignment: Alignment.centerLeft,
+            child: Text(d != null ? pretty(d) : '—', maxLines: 1, style: ctx.typo.bodyLarge?.copyWith(color: d == null ? t.textTertiary : null)),
+          ),
+        ),
+      );
+
+      Widget summaryRow(String label, String value, {bool bold = false, Color? color}) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(children: [
+          Text(label, style: ctx.typo.bodySmall?.copyWith(color: t.textSecondary, fontWeight: FontWeight.w600)),
+          const Spacer(),
+          Text(value, style: (bold ? ctx.typo.titleSmall : ctx.typo.bodyMedium)?.copyWith(fontWeight: FontWeight.w800, color: color ?? t.text)),
         ]),
       );
+
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [IconBadge(Icons.autorenew_rounded, color: AppTheme.brand), const SizedBox(width: 12), Text('Renew Membership', style: context.typo.titleLarge)]),
+              const SizedBox(height: 18),
+              loadingPlans
+                  ? const Center(child: Padding(padding: EdgeInsets.all(20), child: CircularProgressIndicator()))
+                  : DropdownButtonFormField<String>(
+                      value: selectedPlan,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'New Plan*', prefixIcon: Icon(Icons.card_membership_rounded)),
+                      items: plans.whereType<Map>().map((p) => DropdownMenuItem<String>(value: p['id'].toString(), child: Text(PlanOfferUtils.pickerLabel(p), overflow: TextOverflow.ellipsis))).toList(),
+                      onChanged: (v) => setSheet(() { selectedPlan = v; recalc(); }),
+                    ),
+              if (activeOfferText != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(color: AppTheme.brand.withOpacity(0.08), borderRadius: BorderRadius.circular(12), border: Border.all(color: AppTheme.brand.withOpacity(0.3))),
+                  child: Row(children: [
+                    const Icon(Icons.card_giftcard_rounded, size: 16, color: AppTheme.brand),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text('$activeOfferText — included in expiry', style: ctx.typo.bodySmall?.copyWith(color: AppTheme.brand, fontWeight: FontWeight.w700))),
+                  ]),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Row(children: [
+                Expanded(child: dateTile('Start Date', start, onTap: () async {
+                  final d = await showDatePicker(context: ctx, initialDate: start, firstDate: earliestStart, lastDate: DateTime(2030));
+                  if (d != null) setSheet(() { start = d; recalc(); });
+                })),
+                const SizedBox(width: 12),
+                // Expiry is derived from the plan — read only.
+                Expanded(child: dateTile('Expiry Date', expiry, locked: true)),
+              ]),
+              const SizedBox(height: 6),
+              Text(
+                oldExpiry != null
+                    ? 'Current plan ends ${pretty(oldExpiry)} · default start ${pretty(minimumRenewalStart)}. You can backdate up to ${pretty(earliestStart)}. Expiry is set automatically from the plan.'
+                    : 'Default start ${pretty(minimumRenewalStart)} (you may change it). Expiry is set automatically from the plan.',
+                style: context.typo.bodySmall?.copyWith(color: AppTheme.info),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: discountCtrl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                onChanged: (_) => setSheet(() {}),
+                decoration: InputDecoration(
+                  labelText: 'Discount',
+                  prefixIcon: const Icon(Icons.local_offer_rounded),
+                  prefixText: discountIsPercent ? null : '₹ ',
+                  suffixIcon: discountUnitToggle(),
+                  suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
+                  helperText: discountIsPercent && discountInput > 0
+                      ? '${fmtAmt(discountInput)}% of ₹${planAmount.toStringAsFixed(0)} = ₹${discount.toStringAsFixed(0)}'
+                      : 'Discount cannot exceed plan amount',
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text('Payment Method', style: ctx.typo.labelMedium?.copyWith(color: t.textSecondary, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 8),
+              Row(children: [
+                payModeChip('cash', 'Cash', Icons.payments_outlined),
+                const SizedBox(width: 8),
+                payModeChip('upi', 'UPI', Icons.qr_code_2_rounded),
+                const SizedBox(width: 8),
+                payModeChip('split', 'Split', Icons.call_split_rounded),
+              ]),
+              const SizedBox(height: 14),
+              if (payMode != 'split')
+                TextField(
+                  controller: partCtrls.first,
+                  keyboardType: TextInputType.number,
+                  onChanged: (_) => setSheet(() {}),
+                  decoration: InputDecoration(
+                    labelText: 'Amount Paid (${payMode == 'upi' ? 'UPI' : 'Cash'})',
+                    prefixIcon: Icon(payMode == 'upi' ? Icons.qr_code_2_rounded : Icons.payments_outlined),
+                    prefixText: '₹ ',
+                    helperText: 'Leave empty if nothing paid now',
+                    suffixIcon: payable > 0 && paid != payable
+                        ? TextButton(onPressed: () => setSheet(() => partCtrls.first.text = payable.toStringAsFixed(0)), child: const Text('Full'))
+                        : null,
+                  ),
+                )
+              else ...[
+                ...List.generate(partCtrls.length, partRow),
+                Row(children: [
+                  OutlinedButton.icon(
+                    onPressed: partCtrls.length < methods.length
+                        ? () { final m = firstUnused(); if (m != null) setSheet(() { partCtrls.add(TextEditingController()); partMethods.add(m); }); }
+                        : null,
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: Text(partCtrls.length < methods.length ? 'Add part' : 'Max ${methods.length} parts'),
+                  ),
+                  const Spacer(),
+                  Text('Paid ₹${paid.toStringAsFixed(0)} / ₹${payable.toStringAsFixed(0)}', style: ctx.typo.bodySmall?.copyWith(fontWeight: FontWeight.w700, color: paid == payable ? AppTheme.success : t.textSecondary)),
+                ]),
+              ],
+              if (paid > payable)
+                Padding(padding: const EdgeInsets.only(top: 8), child: Text('Payments exceed payable by ₹${(paid - payable).toStringAsFixed(0)}', style: ctx.typo.bodySmall?.copyWith(color: AppTheme.danger, fontWeight: FontWeight.w700))),
+              if (selectedPlan != null) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                  decoration: BoxDecoration(color: t.surfaceAlt, borderRadius: BorderRadius.circular(14), border: Border.all(color: t.border)),
+                  child: Column(children: [
+                    summaryRow('Plan amount', '₹${planAmount.toStringAsFixed(0)}'),
+                    if (discount > 0) summaryRow('Discount', '- ₹${discount.toStringAsFixed(0)}', color: AppTheme.success),
+                    summaryRow('Payable', '₹${payable.toStringAsFixed(0)}', bold: true),
+                    if (paid > 0) summaryRow('Paying now', '₹${paid.toStringAsFixed(0)}'),
+                    summaryRow('Balance due', '₹${due.toStringAsFixed(0)}', bold: true, color: due > 0 ? AppTheme.danger : AppTheme.success),
+                  ]),
+                ),
+              ],
+            ]),
+          ),
+        ),
+        Container(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+          decoration: BoxDecoration(border: Border(top: BorderSide(color: t.border))),
+          child: FireButton(
+            label: selectedPlan == null ? 'Renew Membership' : 'Renew  •  Pay ₹${paid.toStringAsFixed(0)}',
+            icon: Icons.autorenew_rounded,
+            loading: submitting,
+            onPressed: submitting ? null : () async {
+              if (selectedPlan == null) { Toast.error(ctx, 'Select plan'); return; }
+              if (expiry == null) { Toast.error(ctx, 'Could not calculate expiry for this plan'); return; }
+              if (discount < 0 || discount > planAmount) { Toast.error(ctx, 'Discount cannot exceed plan amount ₹${planAmount.toStringAsFixed(0)}'); return; }
+              if (paid < 0 || paid > payable) { Toast.error(ctx, 'Paid amount cannot exceed ₹${payable.toStringAsFixed(0)}'); return; }
+              final payments = [
+                for (var i = 0; i < partCtrls.length; i++)
+                  if (partAmt(i) > 0) {'amount': partAmt(i), 'payment_type': partMethods[i]},
+              ];
+              setSheet(() => submitting = true);
+              try {
+                // Laravel REST: POST /v1/members/{id}/renew
+                await ref.read(apiClientProvider).renewMember(widget.memberId, {
+                  'membership_plan': int.tryParse(selectedPlan!),
+                  'membership_start_date': ymd(start),
+                  'membership_expiry_date': ymd(expiry!),
+                  'paid_amount': paid,
+                  'discount_amount': discount,
+                  'payments': payments,
+                  'payment_method': payments.isNotEmpty ? payments.first['payment_type'] : partMethods.first,
+                });
+                if (mounted) Navigator.pop(ctx);
+                _load();
+                if (mounted) Toast.success(context, 'Membership renewed');
+              } catch (e) {
+                String msg = 'Failed to renew';
+                try {
+                  final data = (e as dynamic).response?.data;
+                  if (data is Map && (data['error'] ?? data['message']) != null) msg = (data['error'] ?? data['message']).toString();
+                } catch (_) {}
+                if (ctx.mounted) { setSheet(() => submitting = false); Toast.error(ctx, msg); }
+              }
+            },
+          ),
+        ),
+      ]);
     }));
   }
 
@@ -1189,8 +1648,9 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
     if (pkg.isEmpty) return 1;
     final n = int.tryParse(pkg);
     if (n != null && n > 0) return n;
-    if (pkg.contains('year') || pkg.contains('annual') || pkg.contains('12')) return 12;
+    // "half-yearly" contains "year" — check it first.
     if (pkg.contains('half') || pkg.contains('6')) return 6;
+    if (pkg.contains('year') || pkg.contains('annual') || pkg.contains('12')) return 12;
     if (pkg.contains('quarter') || pkg.contains('3')) return 3;
     if (pkg.contains('week')) return 0;
     return 1;
@@ -1403,10 +1863,176 @@ class _MemberDetailScreenState extends ConsumerState<MemberDetailScreen> {
         if (d != null) onPick(d);
       },
       child: InputDecorator(
-        decoration: InputDecoration(labelText: label),
-        child: Text("${value.day}-${value.month}-${value.year}", style: context.typo.bodyLarge),
+        decoration: InputDecoration(labelText: label, isDense: true),
+        child: FittedBox(
+          fit: BoxFit.scaleDown, alignment: Alignment.centerLeft,
+          child: Text(DateFormatter.formatDate("${value.year}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')}"), maxLines: 1, style: context.typo.bodyLarge),
+        ),
       ),
     );
+  }
+
+  /// Correct the CURRENT membership (plan / start / expiry) without creating an
+  /// invoice — for mistakes made while adding or renewing. Renew stays the way
+  /// to extend a plan with payment.
+  void _showEditMembershipSheet() {
+    final td = member!;
+    String? selectedPlan = (td['membership_plan'] ?? td['trainee_details']?['membership_plan'])?.toString();
+    if (selectedPlan == '0' || selectedPlan == 'null') selectedPlan = null;
+    DateTime? start = DateTime.tryParse((td['membership_start_date'] ?? '').toString());
+    DateTime? expiry = DateTime.tryParse((td['membership_expiry_date'] ?? '').toString());
+    final origPlan = selectedPlan;
+    final origStart = start;
+    final origExpiry = expiry;
+    bool manualExpiry = false; // true → user picks expiry directly
+    bool loadingPlans = true;
+    bool saving = false;
+    List plans = [];
+
+    String ymd(DateTime d) => "${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}";
+    String pretty(DateTime? d) => d == null ? '-' : DateFormatter.formatDate(ymd(d));
+
+    showAppSheet(context, maxHeightFactor: 0.9, child: StatefulBuilder(builder: (ctx, setSheet) {
+      if (loadingPlans) {
+        Future.microtask(() async {
+          try {
+            final res = await ref.read(apiClientProvider).getMemberships();
+            setSheet(() { plans = res['memberships'] ?? []; loadingPlans = false; });
+          } catch (_) { setSheet(() => loadingPlans = false); }
+        });
+      }
+
+      Map? currentPlan() {
+        if (selectedPlan == null) return null;
+        try { return plans.firstWhere((p) => p['id'].toString() == selectedPlan) as Map; } catch (_) { return null; }
+      }
+
+      // Same expiry maths as Add / Renew (plan package + active offer bonus).
+      void recalc() {
+        if (manualExpiry || start == null) return;
+        final plan = currentPlan();
+        if (plan == null) return;
+        final s = start!;
+        final bonus = PlanOfferUtils.activeBonusDays(plan);
+        final months = _planMonths(plan);
+        if (months <= 0) { expiry = s.add(Duration(days: 6 + bonus)); return; }
+        var y = s.year; var m = s.month + months;
+        while (m > 12) { m -= 12; y += 1; }
+        final lastDay = DateTime(y, m + 1, 0).day;
+        expiry = DateTime(y, m, s.day > lastDay ? lastDay : s.day).subtract(const Duration(days: 1)).add(Duration(days: bonus));
+      }
+
+      final planChanged = selectedPlan != origPlan;
+      final startChanged = origStart == null ? start != null : (start == null || ymd(start!) != ymd(origStart));
+      final expiryChanged = origExpiry == null ? expiry != null : (expiry == null || ymd(expiry!) != ymd(origExpiry));
+      final dirty = planChanged || startChanged || expiryChanged;
+      final t = ctx.tokens;
+
+      Future<void> pick(bool isStart) async {
+        final init = (isStart ? start : expiry) ?? DateTime.now();
+        final d = await showDatePicker(context: ctx, initialDate: init, firstDate: DateTime(2015), lastDate: DateTime(2035));
+        if (d == null) return;
+        setSheet(() {
+          if (isStart) { start = DateTime(d.year, d.month, d.day); recalc(); }
+          else { expiry = DateTime(d.year, d.month, d.day); manualExpiry = true; }
+        });
+      }
+
+      Widget dateTile(String label, DateTime? value, VoidCallback onTap, {bool locked = false}) => InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: InputDecorator(
+          decoration: InputDecoration(labelText: label, suffixIcon: Icon(locked ? Icons.lock_outline_rounded : Icons.event_rounded, size: 16)),
+          child: Text(pretty(value), style: ctx.typo.bodyLarge),
+        ),
+      );
+
+      return SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            IconBadge(Icons.card_membership_rounded, color: AppTheme.brand),
+            const SizedBox(width: 12),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Edit Membership', style: ctx.typo.titleLarge),
+              Text('Fix the current plan or dates. No invoice is created.', style: ctx.typo.bodySmall?.copyWith(color: t.textTertiary)),
+            ])),
+          ]),
+          const SizedBox(height: 18),
+          if (loadingPlans)
+            const Padding(padding: EdgeInsets.symmetric(vertical: 20), child: Center(child: CircularProgressIndicator()))
+          else ...[
+            DropdownButtonFormField<String>(
+              value: plans.any((p) => p is Map && p['id'].toString() == selectedPlan) ? selectedPlan : null,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Membership Plan', prefixIcon: Icon(Icons.card_membership_rounded)),
+              hint: const Text('Select plan'),
+              items: plans.whereType<Map>().map((p) => DropdownMenuItem<String>(value: p['id'].toString(), child: Text(PlanOfferUtils.pickerLabel(p), overflow: TextOverflow.ellipsis))).toList(),
+              onChanged: (v) => setSheet(() { selectedPlan = v; recalc(); }),
+            ),
+            const SizedBox(height: 12),
+            Row(children: [
+              Expanded(child: dateTile('Start Date', start, () => pick(true))),
+              const SizedBox(width: 12),
+              Expanded(child: dateTile('Expiry Date', expiry, () => pick(false), locked: !manualExpiry)),
+            ]),
+            const SizedBox(height: 8),
+            Row(children: [
+              Icon(manualExpiry ? Icons.edit_calendar_rounded : Icons.auto_awesome_rounded, size: 14, color: t.textTertiary),
+              const SizedBox(width: 6),
+              Expanded(child: Text(
+                manualExpiry ? 'Expiry set manually.' : 'Expiry follows plan duration from the start date (incl. active offer).',
+                style: ctx.typo.bodySmall?.copyWith(color: t.textTertiary, fontSize: 11.5),
+              )),
+              TextButton(
+                onPressed: () => setSheet(() { manualExpiry = !manualExpiry; if (!manualExpiry) recalc(); }),
+                style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8), minimumSize: Size.zero, tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                child: Text(manualExpiry ? 'Auto' : 'Set manually', style: const TextStyle(fontSize: 12)),
+              ),
+            ]),
+            if (dirty) ...[
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(color: AppTheme.warning.withOpacity(.10), borderRadius: BorderRadius.circular(12), border: Border.all(color: AppTheme.warning.withOpacity(.35))),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('Changes', style: ctx.typo.labelMedium?.copyWith(fontWeight: FontWeight.w800, color: AppTheme.warning)),
+                  const SizedBox(height: 4),
+                  if (planChanged) Text('Plan → ${currentPlan()?['title'] ?? '-'}', style: ctx.typo.bodySmall),
+                  if (startChanged) Text('Start: ${pretty(origStart)} → ${pretty(start)}', style: ctx.typo.bodySmall),
+                  if (expiryChanged) Text('Expiry: ${pretty(origExpiry)} → ${pretty(expiry)}', style: ctx.typo.bodySmall),
+                ]),
+              ),
+            ],
+            const SizedBox(height: 20),
+            FireButton(
+              label: 'Save Membership',
+              icon: Icons.check_rounded,
+              loading: saving,
+              onPressed: !dirty || saving ? null : () async {
+                if (selectedPlan == null) { Toast.error(ctx, 'Select a plan'); return; }
+                if (start == null || expiry == null) { Toast.error(ctx, 'Start and expiry dates are required'); return; }
+                if (expiry!.isBefore(start!)) { Toast.error(ctx, 'Expiry cannot be before start date'); return; }
+                setSheet(() => saving = true);
+                try {
+                  await ref.read(apiClientProvider).updateMember(widget.memberId, {
+                    'membership_plan': int.tryParse(selectedPlan!) ?? 0,
+                    'membership_start_date': ymd(start!),
+                    'membership_expiry_date': ymd(expiry!),
+                  });
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  _load();
+                  if (mounted) Toast.success(context, 'Membership updated');
+                } catch (e) {
+                  setSheet(() => saving = false);
+                  Toast.error(ctx, 'Failed to update membership');
+                }
+              },
+            ),
+          ],
+        ]),
+      );
+    }));
   }
 
   void _editMember() {

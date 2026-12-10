@@ -32,7 +32,7 @@ android {
     defaultConfig {
         applicationId = "com.gymxbook.app"
         minSdk = flutter.minSdkVersion
-        targetSdk = 35
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
@@ -57,15 +57,8 @@ android {
     }
 }
 
-// mobile_scanner 3.5.7 requests CameraX 1.3.1, whose
-// libimage_processing_util_jni.so is only 4 KB aligned. CameraX 1.4.2+
-// ships a 16 KB compatible version of that native library.
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
-
-    implementation("androidx.camera:camera-core:1.4.2")
-    implementation("androidx.camera:camera-camera2:1.4.2")
-    implementation("androidx.camera:camera-lifecycle:1.4.2")
 }
 
 flutter {

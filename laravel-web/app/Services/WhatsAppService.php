@@ -30,6 +30,69 @@ class WhatsAppService
         return !empty($this->phoneNumberId) && !empty($this->accessToken);
     }
 
+    // ==================== PER-GYM SENDER (custom branded apps) ====================
+
+    /**
+     * Resolve which WhatsApp sender to use for a gym.
+     *
+     * Default: the platform's own number/token from .env.
+     * If the gym owner is linked to a Branded App with "custom WhatsApp" enabled,
+     * that app's phone_number_id / token / api version / template names are used
+     * instead — so the message arrives from the gym's own WhatsApp number.
+     *
+     * $kind = member_welcome | member_renew | member_expired | otp | generic
+     */
+    private function senderFor(int $parentId, string $kind = 'generic'): array
+    {
+        $default = [
+            'phone_number_id' => $this->phoneNumberId,
+            'access_token'    => $this->accessToken,
+            'api_version'     => $this->apiVersion,
+            'template'        => null,       // null → caller's default template
+            'branded'         => false,
+            'label'           => 'platform',
+        ];
+
+        try {
+            $b = \App\Models\BrandedApp::whatsappSenderForGym($parentId);
+        } catch (\Throwable $e) {
+            $b = null;
+        }
+        if (!$b) {
+            return $default;
+        }
+
+        // OTP stays on the platform number unless explicitly allowed for this app.
+        if ($kind === 'otp' && empty($b['otp_from_branded'])) {
+            return $default;
+        }
+
+        return [
+            'phone_number_id' => $b['phone_number_id'],
+            'access_token'    => $b['access_token'] ?: $this->accessToken,  // blank → same WABA as platform
+            'api_version'     => $b['api_version'] ?: $this->apiVersion,
+            'template'        => $b['templates'][$kind] ?? null,
+            'branded'         => true,
+            'label'           => $b['branded_app'] . ($b['display_number'] ? ' (' . $b['display_number'] . ')' : ''),
+        ];
+    }
+
+    private function messagesUrl(array $sender): string
+    {
+        return "https://graph.facebook.com/{$sender['api_version']}/{$sender['phone_number_id']}/messages";
+    }
+
+    /**
+     * Send a business template for a gym, letting a branded sender override
+     * both the sending number and the template name.
+     */
+    private function sendBusinessTemplate(string $kind, string $to, string $defaultTemplate, array $params, int $parentId, string $toName): array
+    {
+        $sender = $this->senderFor($parentId, $kind);
+        $template = $sender['template'] ?: $defaultTemplate;
+        return $this->sendTemplateVia($sender, $to, $template, 'en', $params, $parentId, $toName);
+    }
+
     /**
      * Format phone number exactly like the old WhatsAppHelper
      */
@@ -63,23 +126,46 @@ class WhatsAppService
         int $parentId = 0,
         string $toName = ''
     ): array {
-        if (!$this->isConfigured()) {
+        // Generic template send: use the gym's branded number if it has one,
+        // otherwise the platform number. Template name is used as given.
+        return $this->sendTemplateVia($this->senderFor($parentId, 'generic'), $to, $templateName, $language, $params, $parentId, $toName);
+    }
+
+    /**
+     * Core template sender bound to an explicit sender (number/token/version).
+     */
+    private function sendTemplateVia(
+        array $sender,
+        string $to,
+        string $templateName,
+        string $language,
+        array $params,
+        int $parentId,
+        string $toName
+    ): array {
+        if (empty($sender['phone_number_id']) || empty($sender['access_token'])) {
             return ['success' => false, 'error' => 'WhatsApp not configured'];
         }
 
         $formattedTo = $this->formatPhone($to);
         if (!$formattedTo) {
-            $this->log($to, $toName, $templateName, $language, $params, 'failed', null, null, 'Invalid phone', $parentId);
+            $this->log($to, $toName, $templateName, $language, $params, 'failed', null, null, 'Invalid phone', $parentId, $sender);
             return ['success' => false, 'error' => 'Invalid phone number'];
         }
 
-        $url = "https://graph.facebook.com/{$this->apiVersion}/{$this->phoneNumberId}/messages";
+        $url = $this->messagesUrl($sender);
 
         $components = [];
         if (!empty($params)) {
             $bodyParams = [];
-            foreach ($params as $value) {
-                $bodyParams[] = ['type' => 'text', 'text' => (string)$value];
+            foreach ($params as $key => $value) {
+                $p = ['type' => 'text', 'text' => (string)$value];
+                // Named template variables ({{name}}) need parameter_name;
+                // positional ones ({{1}}) must NOT have it. Decided by array key.
+                if (is_string($key) && $key !== '') {
+                    $p['parameter_name'] = $key;
+                }
+                $bodyParams[] = $p;
             }
             $components[] = ['type' => 'body', 'parameters' => $bodyParams];
         }
@@ -97,7 +183,7 @@ class WhatsAppService
 
         try {
             $response = Http::withHeaders([
-                'Authorization' => 'Bearer ' . $this->accessToken,
+                'Authorization' => 'Bearer ' . $sender['access_token'],
                 'Content-Type' => 'application/json',
             ])->timeout(15)->post($url, $payload);
 
@@ -106,22 +192,24 @@ class WhatsAppService
 
             if ($success) {
                 $messageId = $data['messages'][0]['id'];
-                $this->log($formattedTo, $toName, $templateName, $language, $params, 'sent', $messageId, $data, null, $parentId);
-                return ['success' => true, 'message_id' => $messageId, 'to' => $formattedTo];
+                $this->log($formattedTo, $toName, $templateName, $language, $params, 'sent', $messageId, $data, null, $parentId, $sender);
+                return ['success' => true, 'message_id' => $messageId, 'to' => $formattedTo, 'sender' => $sender['label'], 'template' => $templateName];
             }
 
             $error = $this->extractError($response, $data);
-            $this->log($formattedTo, $toName, $templateName, $language, $params, 'failed', null, $data, $error, $parentId);
+            $this->log($formattedTo, $toName, $templateName, $language, $params, 'failed', null, $data, $error, $parentId, $sender);
             return [
                 'success' => false, 
                 'error' => $error,
                 'http_status' => $response->status(),
                 'raw' => $data,
+                'sender' => $sender['label'],
+                'template' => $templateName,
             ];
 
         } catch (\Exception $e) {
-            $this->log($formattedTo, $toName, $templateName, $language, $params, 'failed', null, null, $e->getMessage(), $parentId);
-            return ['success' => false, 'error' => $e->getMessage()];
+            $this->log($formattedTo, $toName, $templateName, $language, $params, 'failed', null, null, $e->getMessage(), $parentId, $sender);
+            return ['success' => false, 'error' => $e->getMessage(), 'sender' => $sender['label']];
         }
     }
 
@@ -134,7 +222,7 @@ class WhatsAppService
             $gymName ?: 'Your Gym',
             $this->formatDate($expiry)
         ];
-        return $this->sendTemplate($phone, 'gymxbook_member_welcome', 'en', $params, $parentId, $memberName);
+        return $this->sendBusinessTemplate('member_welcome', $phone, 'gymxbook_member_welcome', $params, $parentId, $memberName);
     }
 
     public function sendMemberRenew(string $phone, string $memberName, string $gymName, string $expiry, $amount, int $parentId = 0): array
@@ -146,7 +234,61 @@ class WhatsAppService
             $this->formatDate($expiry),
             $amountStr
         ];
-        return $this->sendTemplate($phone, 'gymxbook_member_renew', 'en', $params, $parentId, $memberName);
+        return $this->sendBusinessTemplate('member_renew', $phone, 'gymxbook_member_renew', $params, $parentId, $memberName);
+    }
+
+    /**
+     * Gym -> Gym referral reward (sent from the PLATFORM number, parent 0).
+     * Template `gymxbook_referral_reward`: {{1}} owner name, {{2}} referred gym, {{3}} days.
+     */
+    public function sendReferralReward(string $phone, string $ownerName, string $referredGym, int $days): array
+    {
+        $params = [$ownerName ?: 'there', $referredGym ?: 'A gym', (string) $days];
+        return $this->sendBusinessTemplate('referral_reward', $phone, 'gymxbook_referral_reward', $params, 0, $ownerName);
+    }
+
+    /**
+     * New GYM OWNER account confirmation (Hinglish), sent from the PLATFORM number.
+     * Template `gxb_user_welcome` (override: WHATSAPP_OWNER_WELCOME_TEMPLATE)
+     * uses NAMED variables: {{name}} owner name, {{gym_name}} gym name.
+     * Never throws — registration must not fail because of WhatsApp.
+     */
+    public function sendOwnerWelcome(string $phone, string $ownerName, string $gymName): array
+    {
+        try {
+            if (!$this->isConfigured()) {
+                return ['success' => false, 'error' => 'WhatsApp not configured'];
+            }
+            $template = env('WHATSAPP_OWNER_WELCOME_TEMPLATE', 'gxb_user_welcome');
+            // String keys → sent as parameter_name (named variables in Meta).
+            $params = [
+                'name'     => $ownerName ?: 'Gym Owner',
+                'gym_name' => $gymName ?: 'Your Gym',
+            ];
+            $sender = $this->senderFor(0, 'generic');
+
+            // Try the language the template was most likely created in; Meta
+            // rejects a template with the wrong locale (error 132001), so fall
+            // back through the common English locales before giving up.
+            $languages = array_values(array_unique(array_filter([
+                env('WHATSAPP_OWNER_WELCOME_LANG', 'en'), 'en', 'en_US', 'en_GB',
+            ])));
+            $result = ['success' => false, 'error' => 'Not sent'];
+            foreach ($languages as $lang) {
+                $result = $this->sendTemplateVia($sender, $phone, $template, $lang, $params, 0, $ownerName);
+                if (!empty($result['success'])) {
+                    return $result;
+                }
+                $code = $result['raw']['error']['code'] ?? null;
+                if ($code !== 132001) {
+                    break; // not a locale problem — retrying won't help
+                }
+            }
+            return $result;
+        } catch (\Throwable $e) {
+            \Log::warning('Owner welcome WhatsApp failed: ' . $e->getMessage());
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
     }
 
     public function sendMemberExpired(string $phone, string $memberName, string $expiry, int $parentId = 0): array
@@ -155,7 +297,7 @@ class WhatsAppService
             $memberName ?: 'Member',
             $this->formatDate($expiry)
         ];
-        return $this->sendTemplate($phone, 'gymxbook_member_expired', 'en', $params, $parentId, $memberName);
+        return $this->sendBusinessTemplate('member_expired', $phone, 'gymxbook_member_expired', $params, $parentId, $memberName);
     }
 
     /**
@@ -171,7 +313,11 @@ class WhatsAppService
      */
     public function sendOtp(string $phone, string $otp, int $parentId = 0): array
     {
-        if (!$this->isConfigured()) {
+        // OTP goes from the platform number unless the gym's branded app has
+        // "send OTP from branded number" turned on.
+        $sender = $this->senderFor($parentId, 'otp');
+
+        if (empty($sender['phone_number_id']) || empty($sender['access_token'])) {
             return ['success' => false, 'error' => 'WhatsApp not configured'];
         }
 
@@ -181,10 +327,10 @@ class WhatsAppService
         }
 
         $otp = str_pad((string)$otp, 6, '0', STR_PAD_LEFT);
-        $templateName = $this->otpTemplateName;   // 'otp'
+        $templateName = $sender['template'] ?: $this->otpTemplateName;   // 'gymxbook_otp' / 'otp'
         $language = 'en';
 
-        $url = "https://graph.facebook.com/{$this->apiVersion}/{$this->phoneNumberId}/messages";
+        $url = $this->messagesUrl($sender);
 
         // === EXACT payload from working PWA WhatsAppHelper::sendOtp ===
         // Attempt 1: Body + Copy Code button (the one succeeding from api.php)
@@ -214,7 +360,7 @@ class WhatsAppService
             ]
         ];
 
-        $result = $this->sendRawPayload($url, $payload, $formattedTo, $templateName, $otp, $parentId);
+        $result = $this->sendRawPayload($url, $payload, $formattedTo, $templateName, $otp, $parentId, $sender);
         if ($result['success']) return $result;
 
         // Attempt 2: Body + URL (PWA fallback)
@@ -224,21 +370,22 @@ class WhatsAppService
             'index' => '0',
             'parameters' => [['type' => 'text', 'text' => $otp]]
         ];
-        $result = $this->sendRawPayload($url, $payload, $formattedTo, $templateName, $otp, $parentId);
+        $result = $this->sendRawPayload($url, $payload, $formattedTo, $templateName, $otp, $parentId, $sender);
         if ($result['success']) return $result;
 
         // Attempt 3: Body only
         $payload['template']['components'] = [
             ['type' => 'body', 'parameters' => [['type' => 'text', 'text' => $otp]]]
         ];
-        return $this->sendRawPayload($url, $payload, $formattedTo, $templateName, $otp, $parentId);
+        return $this->sendRawPayload($url, $payload, $formattedTo, $templateName, $otp, $parentId, $sender);
     }
 
-    private function sendRawPayload(string $url, array $payload, string $to, string $template, string $otp, int $parentId): array
+    private function sendRawPayload(string $url, array $payload, string $to, string $template, string $otp, int $parentId, ?array $sender = null): array
     {
+        $sender = $sender ?: $this->senderFor(0);
         try {
             $response = Http::withHeaders([
-                'Authorization' => 'Bearer ' . $this->accessToken,
+                'Authorization' => 'Bearer ' . $sender['access_token'],
                 'Content-Type' => 'application/json',
             ])->timeout(15)->post($url, $payload);
 
@@ -246,29 +393,62 @@ class WhatsAppService
 
             if ($response->successful() && isset($data['messages'][0]['id'])) {
                 $msgId = $data['messages'][0]['id'];
-                $this->log($to, 'OTP', $template, 'en', [$otp], 'sent', $msgId, $data, null, $parentId);
-                return ['success' => true, 'message_id' => $msgId, 'to' => $to, 'response' => $data];
+                $this->log($to, 'OTP', $template, 'en', [$otp], 'sent', $msgId, $data, null, $parentId, $sender);
+                return ['success' => true, 'message_id' => $msgId, 'to' => $to, 'response' => $data, 'sender' => $sender['label']];
             }
 
             $error = $this->extractError($response, $data);
-            $this->log($to, 'OTP', $template, 'en', [$otp], 'failed', null, $data, $error, $parentId);
+            $this->log($to, 'OTP', $template, 'en', [$otp], 'failed', null, $data, $error, $parentId, $sender);
             return [
                 'success' => false, 
                 'error' => $error,
                 'http_status' => $response->status(),
                 'raw_response' => $data,
                 'response' => $data,
+                'sender' => $sender['label'],
             ];
 
         } catch (\Exception $e) {
-            $this->log($to, 'OTP', $template, 'en', [$otp], 'failed', null, null, $e->getMessage(), $parentId);
+            $this->log($to, 'OTP', $template, 'en', [$otp], 'failed', null, null, $e->getMessage(), $parentId, $sender);
             return ['success' => false, 'error' => $e->getMessage()];
         }
     }
 
+    /**
+     * Super-admin helper: send a test message through a branded app's sender
+     * (used by the "Send test" button on the Branded App form).
+     */
+    public function sendBrandedTest(\App\Models\BrandedApp $app, string $to, string $kind = 'member_welcome'): array
+    {
+        $cfg = $app->whatsappSender();
+        if (!$cfg) {
+            return ['success' => false, 'error' => 'Custom WhatsApp is not enabled or Phone Number ID is empty for this app.'];
+        }
+        $sender = [
+            'phone_number_id' => $cfg['phone_number_id'],
+            'access_token'    => $cfg['access_token'] ?: $this->accessToken,
+            'api_version'     => $cfg['api_version'] ?: $this->apiVersion,
+            'template'        => $cfg['templates'][$kind] ?? null,
+            'branded'         => true,
+            'label'           => $cfg['branded_app'] . ' (test)',
+        ];
+        $defaults = \App\Models\BrandedApp::WHATSAPP_TEMPLATE_KEYS;
+        $template = $sender['template'] ?: ($defaults[$kind] ?? null);
+        if (!$template) {
+            return ['success' => false, 'error' => "No template name configured for '{$kind}'."];
+        }
+        $expiry = $this->formatDate(now()->addDays(30));
+        $params = match ($kind) {
+            'member_renew'   => ['Test Member', $app->name, $expiry, '1,000'],
+            'member_expired' => ['Test Member', $expiry],
+            default          => ['Test Member', $app->name, $expiry],
+        };
+        return $this->sendTemplateVia($sender, $to, $template, 'en', $params, 0, 'Branded test');
+    }
+
     // ==================== LOGGING ====================
 
-    private function log($to, $toName, $template, $language, $params, $status, $messageId = null, $response = null, $error = null, $parentId = 0)
+    private function log($to, $toName, $template, $language, $params, $status, $messageId = null, $response = null, $error = null, $parentId = 0, ?array $sender = null)
     {
         try {
             WhatsAppLog::create([
@@ -280,6 +460,7 @@ class WhatsAppService
                 'message_id'    => $messageId,
                 'status'        => $status,
                 'response'      => is_array($response) ? json_encode($response) : $response,
+                'sender_phone_number_id' => $sender['phone_number_id'] ?? $this->phoneNumberId,
             ]);
         } catch (\Exception $e) {
             Log::error('WhatsApp log failed: ' . $e->getMessage());

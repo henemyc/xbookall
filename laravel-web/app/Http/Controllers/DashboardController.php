@@ -22,6 +22,9 @@ class DashboardController extends BaseController
             return $this->error('Permission denied', 403);
         }
 
+        // Super Admin scheduled broadcasts: cache-gated, no DB hit unless one is due.
+        app(\App\Services\ScheduledNotificationService::class)->dispatchDueIfAny();
+
         $currentUser = $this->currentUser();
 
         if (!$currentUser) {
@@ -116,6 +119,28 @@ class DashboardController extends BaseController
                 ];
             });
 
+        // Members whose membership ends within the next 5 days (today included), soonest first.
+        $expiringMembers = User::where('type', 'trainee')
+            ->whereIn('parent_id', $parentIds)
+            ->whereHas('traineeDetails', function ($q) {
+                $q->whereBetween('membership_expiry_date', [now()->toDateString(), now()->addDays(5)->toDateString()]);
+            })
+            ->with('traineeDetails.membership')
+            ->get()
+            ->sortBy(fn ($m) => (string) $m->traineeDetails?->membership_expiry_date)
+            ->take(5)
+            ->values()
+            ->map(function ($member) {
+                $detail = $member->traineeDetails;
+                return [
+                    'id' => $member->id,
+                    'name' => $member->name,
+                    'plan_name' => $detail?->membership?->title ?? 'No Plan',
+                    'membership_expiry_date' => $detail?->membership_expiry_date,
+                    'joined_at' => $member->created_at,
+                ];
+            });
+
         $showRevenueExpenseCard = Setting::getValue('show_revenue_expense_card', $gymOwnerId, '0') === '1';
 
         $todayCheckins = Attendance::whereIn('parent_id', $parentIds)
@@ -162,12 +187,42 @@ class DashboardController extends BaseController
             ],
             'show_revenue_expense_card' => $showRevenueExpenseCard,
             'recent_members' => $recentMembers,
+            'expiring_members' => $expiringMembers,
             'expired_members' => $expiredMembers,
             'today_checkins' => $todayCheckins,
             'trial_offer' => $trialOffer,
+            // Hero slider banners (Super Admin → Banners). Empty array = greeting only.
+            'banners' => $this->bannersFor($request, $currentUser, $gymOwnerId),
             'subscription_status' => $currentUser->subscription_status,
             'subscription_ends_at' => $currentUser->subscription_ends_at ? $currentUser->subscription_ends_at->toIso8601String() : null,
         ]);
+    }
+
+    /** Never let the banner system break the dashboard. */
+    private function bannersFor(Request $request, User $actor, int $gymOwnerId): array
+    {
+        try {
+            $owner = $actor->id === $gymOwnerId ? $actor : User::find($gymOwnerId);
+            if (!$owner) return [];
+            return app(\App\Services\BannerService::class)->bannersFor(
+                $owner,
+                $actor,
+                $request->header('X-App-Package') ?: $request->input('package_name'),
+                $request->header('X-App-Version'),
+                $request->header('X-App-OS')
+            );
+        } catch (\Throwable $e) {
+            \Log::warning('Banner resolve failed: ' . $e->getMessage());
+            return [];
+        }
+    }
+
+    /** POST /banners/{id}/event  {event: impression|tap} — aggregated per day. */
+    public function bannerEvent(Request $request, int $id): JsonResponse
+    {
+        $event = $request->input('event') === 'tap' ? 'taps' : 'impressions';
+        try { \App\Models\AppBannerStat::bump($id, $event); } catch (\Throwable $e) {}
+        return $this->success([]);
     }
 
     private function ensureTrialDiscountColumns(): void
@@ -290,6 +345,8 @@ class DashboardController extends BaseController
                 'reason' => 'active',
                 'visible_from_day' => 3,
                 'visible_until_day' => 7,
+                // Task 59: first-year percent offer (12-month prices)
+                'percent' => (int) Setting::getValue('trial_offer_percent', 1, 30),
             ];
         } catch (\Throwable $e) {
             Log::warning('getTrialOffer dashboard failed: ' . $e->getMessage());

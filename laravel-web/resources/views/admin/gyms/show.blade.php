@@ -57,6 +57,26 @@
                 <button type="submit" class="btn btn-sm btn-outline-primary w-100">Save Acquisition</button>
             </form>
 
+            <form action="{{ route('admin.gyms.updateBrandedApp', $gym->id) }}" method="POST" class="border rounded-3 p-3 mb-3 text-start">
+                @csrf
+                <div class="small text-muted mb-2"><i class="bi bi-phone-flip me-1"></i> Custom Branded App</div>
+                @if(!($brandedAppsReady ?? false))
+                    <div class="small text-warning mb-2">Run migrations to enable (branded_apps table / users.branded_app_id).</div>
+                @endif
+                <select name="branded_app_id" class="form-select form-select-sm mb-2" {{ ($brandedAppsReady ?? false) ? '' : 'disabled' }}>
+                    <option value="">— Default GymXBook app —</option>
+                    @foreach(($brandedApps ?? []) as $ba)
+                        <option value="{{ $ba->id }}" {{ (int) ($gym->branded_app_id ?? 0) === (int) $ba->id ? 'selected' : '' }}>
+                            {{ $ba->name }} ({{ $ba->package_name }}) v{{ $ba->app_version }}{{ $ba->is_active ? '' : ' — disabled' }}
+                        </option>
+                    @endforeach
+                </select>
+                <div class="small text-muted mb-2">
+                    Linked gyms get the branded app's update version &amp; link — works even for already delivered builds. Manage apps in <a href="{{ route('admin.branded-apps.index') }}">Branded Apps</a>.
+                </div>
+                <button type="submit" class="btn btn-sm btn-outline-primary w-100" {{ ($brandedAppsReady ?? false) ? '' : 'disabled' }}>Save Branded App</button>
+            </form>
+
             <div class="text-center mb-4">
                 @if($gym->is_active)
                     <span class="badge bg-success fs-6 px-3 py-2">✅ Active</span>
@@ -214,7 +234,7 @@
                                 @foreach($plans as $plan)
                                     @php
                                         $interval = strtolower((string) ($plan->interval ?? 'monthly'));
-                                        $legacyMonths = str_contains($interval, 'year') || str_contains($interval, 'annual') || str_contains($interval, '12') ? 12 : (str_contains($interval, 'quarter') || str_contains($interval, '3') ? 3 : (str_contains($interval, 'half') || str_contains($interval, '6') ? 6 : 1));
+                                        $legacyMonths = str_contains($interval, 'half') || str_contains($interval, '6') ? 6 : (str_contains($interval, 'year') || str_contains($interval, 'annual') || str_contains($interval, '12') ? 12 : (str_contains($interval, 'quarter') || str_contains($interval, '3') ? 3 : 1));
                                     @endphp
                                     <option value="{{ $plan->id }}" data-months="{{ $legacyMonths }}" @selected((int) $gym->subscription === (int) $plan->id)>
                                         {{ $plan->title }} - ₹{{ number_format($plan->package_amount) }}/{{ $plan->interval }}

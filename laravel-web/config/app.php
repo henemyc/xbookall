@@ -69,6 +69,10 @@ return [
 
     'key' => env('APP_KEY'),
 
+    // Optional secret for the HTTP scheduler endpoint (/cron/run?key=…).
+    // Leave empty to use a key derived from APP_KEY.
+    'cron_key' => env('CRON_KEY', ''),
+
     'cipher' => 'AES-256-CBC',
 
     /*

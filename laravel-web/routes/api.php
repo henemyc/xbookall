@@ -51,6 +51,7 @@ Route::prefix('v1')->group(function () {
     Route::post('/login/send-otp', [AuthController::class, 'sendLoginOtp'])->middleware('throttle:3,15');
     Route::post('/login/verify-otp', [AuthController::class, 'verifyLoginOtp'])->middleware('throttle:5,15');
     Route::post('/register', [AuthController::class, 'register']);
+    Route::post('/referral/validate', [\App\Http\Controllers\ReferralController::class, 'validateCode'])->middleware('throttle:20,1');
     Route::post('/send-otp', [AuthController::class, 'sendOtp']);
     Route::post('/verify-otp', [AuthController::class, 'verifyOtp']);
     Route::post('/forgot-password/send-otp', [AuthController::class, 'forgotPasswordSendOtp']);
@@ -69,7 +70,7 @@ Route::match(['get', 'post'], '/v1/subscription/webhook/phonepe', [SubscriptionC
 Route::match(['get', 'post'], '/v1/subscription/webhook/instamojo', [SubscriptionController::class, 'instamojoCallback']);
 
 // Protected routes - auth required (Sanctum)
-Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
+Route::prefix('v1')->middleware(['auth:sanctum', 'trial.gate'])->group(function () {
     // User info
     Route::get('/me', [AuthController::class, 'me']);
     Route::post('/logout', [AuthController::class, 'logout']);
@@ -89,16 +90,42 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::post('/members/{id}/documents', [MemberDocumentController::class, 'store']);
     Route::delete('/members/{id}/documents/{docType}', [MemberDocumentController::class, 'destroy']);
     Route::post('/change-password', [AuthController::class, 'changePassword']);
+    Route::post('/account/delete', [AuthController::class, 'deleteAccount']);
     
+    // Guided trial (checklist, earned days, value ledger, offer)
+    Route::get('/trial/progress', [\App\Http\Controllers\TrialController::class, 'progress']);
+
     // Dashboard & Reports
     Route::get('/dashboard', [DashboardController::class, 'index']);
+    Route::post('/banners/{id}/event', [DashboardController::class, 'bannerEvent'])->middleware('throttle:60,1');
     Route::get('/reports', [ReportController::class, 'index']);
     Route::get('/transactions', [ReportController::class, 'transactions']);
     Route::get('/member-transactions', [ReportController::class, 'memberTransactions']);
     
     // Members
+    // Refer & Earn (gym owner)
+    Route::get('/referral/me', [\App\Http\Controllers\ReferralController::class, 'me']);
+
+    // Enquiries / leads (all plans)
+    Route::get('/enquiries', [\App\Http\Controllers\EnquiryController::class, 'index']);
+    Route::get('/enquiries/stats', [\App\Http\Controllers\EnquiryController::class, 'stats']);
+    Route::get('/enquiries/meta', [\App\Http\Controllers\EnquiryController::class, 'meta']);
+    Route::post('/enquiries', [\App\Http\Controllers\EnquiryController::class, 'store']);
+    Route::get('/enquiries/{id}', [\App\Http\Controllers\EnquiryController::class, 'show']);
+    Route::put('/enquiries/{id}', [\App\Http\Controllers\EnquiryController::class, 'update']);
+    Route::delete('/enquiries/{id}', [\App\Http\Controllers\EnquiryController::class, 'destroy']);
+    Route::post('/enquiries/{id}/followups', [\App\Http\Controllers\EnquiryController::class, 'addFollowup']);
+    Route::post('/enquiries/{id}/status', [\App\Http\Controllers\EnquiryController::class, 'changeStatus']);
+    Route::post('/enquiries/{id}/assign', [\App\Http\Controllers\EnquiryController::class, 'assign']);
+    Route::get('/enquiries/{id}/convert', [\App\Http\Controllers\EnquiryController::class, 'convertPrefill']);
+    Route::post('/enquiries/{id}/convert', [\App\Http\Controllers\EnquiryController::class, 'convert']);
+    Route::post('/enquiries/{id}/converted', [\App\Http\Controllers\EnquiryController::class, 'markConverted']);
+
     Route::get('/members', [MemberController::class, 'index']);
     Route::post('/members', [MemberController::class, 'store']);
+    Route::get('/members/check-phone', [MemberController::class, 'checkPhone']);
+    Route::get('/members/bulk-leave', [MemberController::class, 'bulkLeave']);
+    Route::post('/members/bulk-leave', [MemberController::class, 'bulkLeave']);
     Route::get('/members/{id}', [MemberController::class, 'show']);
     Route::put('/members/{id}', [MemberController::class, 'update']);
     Route::delete('/members/{id}', [MemberController::class, 'destroy']);
@@ -106,6 +133,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::post('/members/{id}/renew', [MemberController::class, 'renew']);
     Route::post('/members/{id}/freeze', [MemberController::class, 'freeze']);
     Route::post('/members/{id}/unfreeze', [MemberController::class, 'unfreeze']);
+    Route::post('/members/{id}/leave', [MemberController::class, 'leave']);
+    Route::post('/members/{id}/rejoin', [MemberController::class, 'rejoin']);
     
     // Attendance
     Route::get('/attendance', [AttendanceController::class, 'index']);
@@ -144,6 +173,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     
     // Memberships (Plans)
     Route::get('/memberships', [MembershipController::class, 'index']);
+    Route::get('/memberships/{id}/expiry-preview', [MembershipController::class, 'expiryPreview']);
     Route::post('/memberships', [MembershipController::class, 'store']);
     Route::put('/memberships/{id}', [MembershipController::class, 'update']);
     Route::delete('/memberships/{id}', [MembershipController::class, 'destroy']);

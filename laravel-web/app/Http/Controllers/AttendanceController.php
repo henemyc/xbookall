@@ -61,6 +61,9 @@ class AttendanceController extends BaseController
         $userId = $request->user_id ?? ($user ? $user->id : 0);
         $type = $request->type ?? 'checkin';
         if (!$userId || !User::where('id', $userId)->where('type', 'trainee')->whereIn('parent_id', $parentIds)->exists()) {
+            if ($userId && User::where('id', $userId)->where('type', User::TYPE_LEFT_MEMBER)->whereIn('parent_id', $parentIds)->exists()) {
+                return $this->error('This member has left the gym. Rejoin them from Members → Left to allow check-in.', 403);
+            }
             return $this->error('Member not found for this gym', 404);
         }
         $today = now('Asia/Kolkata')->toDateString();
@@ -217,6 +220,9 @@ class AttendanceController extends BaseController
         $type = $request->input('type', 'checkin');
 
         if ($user->type !== 'trainee' && !User::where('id', $userId)->where('type', 'trainee')->where('parent_id', $pid)->exists()) {
+            if (User::where('id', $userId)->where('type', User::TYPE_LEFT_MEMBER)->where('parent_id', $pid)->exists()) {
+                return $this->error('This member has left the gym. Rejoin them from Members → Left to allow check-in.', 403);
+            }
             return $this->error('Member not found for this gym', 404);
         }
 
@@ -481,12 +487,14 @@ class AttendanceController extends BaseController
     private function autoCheckoutOldRecordsOnly($parentIds, $date): void
     {
         try {
+            // Compare against IST "now" from PHP, not MySQL NOW() (DB may be UTC).
+            $nowStr = now('Asia/Kolkata')->format('Y-m-d H:i:s');
             Attendance::whereIn('parent_id', $parentIds)
                 ->where('date', $date)
                 ->whereNull('checked_out_time')
-                ->whereRaw("TIMESTAMPDIFF(HOUR, CONCAT(date, ' ', checked_in_time), NOW()) >= 4")
+                ->whereRaw("TIMESTAMPDIFF(MINUTE, CONCAT(date, ' ', checked_in_time), ?) >= 240", [$nowStr])
                 ->update([
-                    'checked_out_time' => DB::raw("ADDTIME(checked_in_time, '04:00:00')"),
+                    'checked_out_time' => DB::raw("LEAST(ADDTIME(checked_in_time, '04:00:00'), '23:59:59')"),
                     'notes' => DB::raw("CONCAT(COALESCE(notes, ''), ' | Auto checkout after 4h')"),
                     'status' => 2,
                 ]);

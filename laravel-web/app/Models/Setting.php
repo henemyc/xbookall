@@ -51,4 +51,14 @@ class Setting extends Model
             ['value' => (string) $value, 'type' => 'text']
         );
     }
+
+    /**
+     * Gym city used to prefill "City" on Add Member (web + app).
+     * Only the explicit `company_city` setting is used (set at registration or
+     * in Settings → Gym Profile). Returns '' when not set.
+     */
+    public static function gymCity(int $parentId): string
+    {
+        return trim((string) static::getValue('company_city', $parentId, ''));
+    }
 }

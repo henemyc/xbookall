@@ -160,9 +160,13 @@
             <div class="d-flex align-items-start justify-content-between mb-4">
                 <div>
                     <div class="settings-card-title"><i class="bi bi-phone me-2 text-primary"></i> App Update Control</div>
-                    <div class="settings-muted">Control Flutter app version, update link and force-update behavior shown inside the app.</div>
+                    <div class="settings-muted">Control Flutter app version, update link and force-update behavior shown inside the <strong>default GymXBook app</strong>.</div>
+                    <div class="settings-muted mt-1"><i class="bi bi-info-circle me-1"></i> These settings do <strong>not</strong> apply to custom branded apps (e.g. <span class="code-pill">com.spartangymcc.app</span>). Manage those separately in <a href="{{ route('admin.branded-apps.index') }}">Branded Apps</a>.</div>
                 </div>
-                <span class="badge bg-primary">Current latest: {{ $platform['app_version'] }}</span>
+                <div class="d-flex flex-column gap-1 align-items-end">
+                    <span class="badge bg-success"><i class="bi bi-android2 me-1"></i>Android: {{ $platform['app_version'] }}</span>
+                    <span class="badge bg-dark"><i class="bi bi-apple me-1"></i>iOS: {{ $platform['ios_app_version'] ?: $platform['app_version'] . ' (same as Android)' }}</span>
+                </div>
             </div>
 
             <form action="{{ route('admin.settings.platform') }}" method="POST">
@@ -172,29 +176,68 @@
                         <label class="form-label">App Name</label>
                         <input type="text" name="app_name" class="form-control" value="{{ $platform['app_name'] }}">
                     </div>
-                    <div class="col-md-6">
-                        <label class="form-label">Latest Flutter App Version</label>
-                        <input type="text" name="app_version" class="form-control" value="{{ $platform['app_version'] }}" placeholder="1.1.0">
-                        <div class="form-text">If installed version is lower, app shows Update Available.</div>
-                    </div>
-                    <div class="col-12">
-                        <label class="form-label">Flutter App Download / Update Link</label>
-                        <input type="url" name="app_download_url" class="form-control" value="{{ $platform['app_download_url'] ?? '' }}" placeholder="https://app.gymxbook.com/downloads/gymxbook.apk">
-                    </div>
-                    <div class="col-12">
-                        <label class="form-label">Update Message</label>
-                        <textarea name="update_message" class="form-control" rows="3">{{ $platform['update_message'] ?? 'A new version of GymXBook is available.' }}</textarea>
-                    </div>
-                    <div class="col-md-4">
-                        <div class="mini-info h-100">
+                </div>
+
+                {{-- ANDROID --}}
+                <div class="mini-info mt-3">
+                    <div class="fw-bold mb-2"><i class="bi bi-android2 me-1 text-success"></i> Android (Play Store)</div>
+                    <div class="row g-3">
+                        <div class="col-md-4">
+                            <label class="form-label">Latest Android Version</label>
+                            <input type="text" name="app_version" class="form-control" value="{{ $platform['app_version'] }}" placeholder="1.2.74">
+                            <div class="form-text">If installed version is lower, app shows Update Available.</div>
+                        </div>
+                        <div class="col-md-8">
+                            <label class="form-label">Play Store / APK Link</label>
+                            <input type="url" name="app_download_url" class="form-control" value="{{ $platform['app_download_url'] ?? '' }}" placeholder="https://play.google.com/store/apps/details?id=com.gymxbook.app">
+                        </div>
+                        <div class="col-md-8">
+                            <label class="form-label">Update Message</label>
+                            <textarea name="update_message" class="form-control" rows="2">{{ $platform['update_message'] ?? 'A new version of GymXBook is available.' }}</textarea>
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label d-block">&nbsp;</label>
                             <div class="form-check form-switch">
                                 <input type="hidden" name="force_update" value="0">
                                 <input class="form-check-input" type="checkbox" name="force_update" value="1" id="forceUpdateSwitch" {{ ($platform['force_update'] ?? '0') == '1' ? 'checked' : '' }}>
-                                <label class="form-check-label fw-bold" for="forceUpdateSwitch">Force update</label>
+                                <label class="form-check-label fw-bold" for="forceUpdateSwitch">Force update (Android)</label>
                             </div>
-                            <div class="settings-muted mt-2">When enabled, users cannot dismiss the update sheet.</div>
+                            <div class="settings-muted mt-1">Users cannot dismiss the update sheet.</div>
                         </div>
                     </div>
+                </div>
+
+                {{-- iOS --}}
+                <div class="mini-info mt-3">
+                    <div class="fw-bold mb-2"><i class="bi bi-apple me-1"></i> iOS (App Store)</div>
+                    <div class="row g-3">
+                        <div class="col-md-4">
+                            <label class="form-label">Latest iOS Version</label>
+                            <input type="text" name="ios_app_version" class="form-control" value="{{ $platform['ios_app_version'] ?? '' }}" placeholder="leave blank = same as Android">
+                            <div class="form-text">iOS releases lag behind Android (App Review). Set this only after the iOS build is live.</div>
+                        </div>
+                        <div class="col-md-8">
+                            <label class="form-label">App Store Link</label>
+                            <input type="url" name="ios_app_download_url" class="form-control" value="{{ $platform['ios_app_download_url'] ?? '' }}" placeholder="https://apps.apple.com/app/id6831729001">
+                            <div class="form-text">Blank = <span class="code-pill">https://apps.apple.com/app/id6831729001</span></div>
+                        </div>
+                        <div class="col-md-8">
+                            <label class="form-label">iOS Update Message</label>
+                            <textarea name="ios_update_message" class="form-control" rows="2" placeholder="Blank = same message as Android">{{ $platform['ios_update_message'] ?? '' }}</textarea>
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label d-block">&nbsp;</label>
+                            <div class="form-check form-switch">
+                                <input type="hidden" name="ios_force_update" value="0">
+                                <input class="form-check-input" type="checkbox" name="ios_force_update" value="1" id="iosForceUpdateSwitch" {{ ($platform['ios_force_update'] ?? '0') == '1' ? 'checked' : '' }}>
+                                <label class="form-check-label fw-bold" for="iosForceUpdateSwitch">Force update (iOS)</label>
+                            </div>
+                            <div class="settings-muted mt-1">Independent of the Android switch.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="row g-3 mt-1">
                     <div class="col-md-4">
                         <label class="form-label">Support Email</label>
                         <input type="email" name="support_email" class="form-control" value="{{ $platform['support_email'] }}">
@@ -207,6 +250,26 @@
                         <label class="form-label">Website</label>
                         <input type="url" name="website" class="form-control" value="{{ $platform['website'] }}">
                     </div>
+
+                    <div class="col-12 mt-4">
+                        <h6 class="fw-bold mb-1">Guided trial &amp; offer</h6>
+                        <div class="text-muted small mb-2">Shown to trial gyms on the dashboard and paywall. Changes apply instantly to every trial gym.</div>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">Trial offer discount (%)</label>
+                        <div class="input-group">
+                            <input type="number" name="trial_offer_percent" min="0" max="90" step="1" class="form-control" value="{{ $platform['trial_offer_percent'] }}">
+                            <span class="input-group-text">%</span>
+                        </div>
+                        <div class="form-text">Off any 12-month plan while the trial offer is live. Set 0 to disable the offer.</div>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label d-block">Trial nudges on WhatsApp</label>
+                        <div class="form-check form-switch mt-2">
+                            <input class="form-check-input" type="checkbox" name="trial_nudge_whatsapp" value="1" id="trialNudgeWa" {{ $platform['trial_nudge_whatsapp'] === '1' ? 'checked' : '' }}>
+                            <label class="form-check-label" for="trialNudgeWa">Also send trial nudges via WhatsApp (template <code>gxb_trial_nudge</code>)</label>
+                        </div>
+                    </div>
                 </div>
                 <div class="mt-4">
                     <button type="submit" class="btn btn-primary">
@@ -214,6 +277,47 @@
                     </button>
                 </div>
             </form>
+        </div>
+
+        {{-- Favicon --}}
+        @php
+            $favicon = $platform['site_favicon'] ?? '';
+            $faviconUrl = $favicon ? (str_starts_with($favicon, 'http') ? $favicon : url($favicon)) : '';
+        @endphp
+        <div class="settings-panel mt-4">
+            <div class="settings-card-title"><i class="bi bi-star me-2 text-primary"></i> Website Favicon</div>
+            <div class="settings-muted mb-3">The small icon shown in the browser tab for the Super Admin panel, Gym Owner panel, login and maintenance pages.</div>
+
+            <div class="d-flex flex-wrap align-items-center gap-4">
+                <div class="text-center">
+                    <div class="border rounded-3 d-flex align-items-center justify-content-center bg-light" style="width:88px;height:88px;">
+                        @if($faviconUrl)
+                            <img src="{{ $faviconUrl }}?v={{ time() }}" alt="Favicon" style="max-width:64px;max-height:64px;">
+                        @else
+                            <i class="bi bi-image text-muted" style="font-size:28px;"></i>
+                        @endif
+                    </div>
+                    <div class="settings-muted mt-1" style="font-size:11px;">{{ $faviconUrl ? 'Current' : 'Not set' }}</div>
+                </div>
+
+                <form action="{{ url('/admin/settings/favicon') }}" method="POST" enctype="multipart/form-data" class="flex-grow-1" style="min-width:260px;max-width:520px;">
+                    @csrf
+                    <label class="form-label">Upload new favicon</label>
+                    <input type="file" name="favicon" class="form-control" accept=".png,.ico,.svg,.jpg,.jpeg,.webp" required>
+                    <div class="form-text">PNG / ICO / SVG, square, 32×32 to 512×512 px, under 1 MB. Saved to <span class="code-pill">public/uploads/branding/</span>.</div>
+                    <div class="mt-3 d-flex gap-2">
+                        <button type="submit" class="btn btn-primary"><i class="bi bi-upload me-2"></i> Upload Favicon</button>
+                    </div>
+                </form>
+
+                @if($faviconUrl)
+                    <form action="{{ url('/admin/settings/favicon') }}" method="POST" onsubmit="return confirm('Remove the current favicon?');">
+                        @csrf
+                        <input type="hidden" name="remove_favicon" value="1">
+                        <button type="submit" class="btn btn-outline-danger"><i class="bi bi-trash me-1"></i> Remove</button>
+                    </form>
+                @endif
+            </div>
         </div>
     </div>
 
@@ -316,7 +420,9 @@
                     <div class="settings-card-title"><i class="bi bi-tools me-2 text-warning"></i> Platform Maintenance Mode</div>
                     <div class="settings-muted">Control maintenance for the Gym Owner web panel and Flutter app from Super Admin.</div>
                 </div>
-                @php($mStatus = $maintenance['status'] ?? [])
+                @php
+                    $mStatus = $maintenance['status'] ?? [];
+                @endphp
                 @if(!empty($mStatus['active']))
                     <span class="badge bg-danger px-3 py-2">Active Now</span>
                 @elseif(!empty($mStatus['scheduled']))
@@ -483,6 +589,7 @@
                             <option value="gymxbook_member_renew">gymxbook_member_renew</option>
                             <option value="gymxbook_member_expired">gymxbook_member_expired</option>
                             <option value="gymxbook_otp">gymxbook_otp</option>
+                            <option value="gxb_user_welcome">gxb_user_welcome (new gym owner)</option>
                             <option value="custom">Custom / Free Text</option>
                         </select>
                     </div>
@@ -518,6 +625,14 @@
                     <div class="form-text">Sent as body + copy_code button coupon code.</div>
                 </div>
 
+                <div id="waParamsOwnerWelcome" class="wa-params d-none mt-3">
+                    <div class="row g-2">
+                        <div class="col-md-6"><input type="text" name="owner_name" class="form-control form-control-sm" value="Rahul" placeholder="Owner Name (name)"></div>
+                        <div class="col-md-6"><input type="text" name="gym_name" class="form-control form-control-sm" value="Nexa Fitness" placeholder="Gym Name (gym_name)"></div>
+                    </div>
+                    <div class="form-text">Sent from the platform number. Tries language en → en_US → en_GB automatically.</div>
+                </div>
+
                 <div id="waParamsCustom" class="wa-params d-none mt-3">
                     <label class="form-label small">Custom Message</label>
                     <textarea name="test_message" class="form-control form-control-sm" rows="2">Hello from GymXBook SuperAdmin! This is a custom test.</textarea>
@@ -531,6 +646,55 @@
             <div class="mt-3 d-flex gap-2 flex-wrap">
                 <form action="{{ route('admin.settings.whatsapp.test-connection') }}" method="POST">@csrf<button type="submit" class="btn btn-outline-success"><i class="bi bi-plug me-1"></i> Test Connection</button></form>
                 <form action="{{ route('admin.settings.whatsapp.diagnose') }}" method="POST">@csrf<button type="submit" class="btn btn-outline-primary"><i class="bi bi-bug me-1"></i> Full Diagnose</button></form>
+            </div>
+
+            {{-- Recent WhatsApp log (all gyms) --}}
+            <div class="mt-4">
+                <div class="d-flex align-items-center justify-content-between mb-2">
+                    <strong><i class="bi bi-journal-text me-1"></i> Recent WhatsApp sends</strong>
+                    <span class="settings-muted small">Last 15 · newest first</span>
+                </div>
+                @if(empty($whatsappLogs) || $whatsappLogs->isEmpty())
+                    <div class="mini-info small text-muted">No WhatsApp messages logged yet.</div>
+                @else
+                <div class="table-responsive" style="max-height:360px;overflow:auto;border:1px solid rgba(148,163,184,.25);border-radius:12px;">
+                    <table class="table table-sm align-middle mb-0" style="font-size:12px;">
+                        <thead class="table-light" style="position:sticky;top:0;">
+                            <tr><th>Time</th><th>To</th><th>Template</th><th>Status</th><th>Meta response / error</th></tr>
+                        </thead>
+                        <tbody>
+                        @foreach($whatsappLogs as $wl)
+                            @php
+                                $resp = $wl->response;
+                                $decoded = is_string($resp) ? json_decode($resp, true) : (is_array($resp) ? $resp : null);
+                                $short = '';
+                                if (is_array($decoded)) {
+                                    if (!empty($decoded['error'])) {
+                                        $e = $decoded['error'];
+                                        $short = 'code ' . ($e['code'] ?? '?') . ' · ' . ($e['error_data']['details'] ?? $e['message'] ?? '');
+                                    } elseif (!empty($decoded['messages'][0]['id'])) {
+                                        $short = 'accepted · ' . ($decoded['messages'][0]['message_status'] ?? 'queued');
+                                    }
+                                }
+                                if ($short === '' && is_string($resp)) $short = \Illuminate\Support\Str::limit($resp, 140);
+                                $when = '';
+                                try { if ($wl->created_at) $when = \Carbon\Carbon::parse($wl->created_at)->timezone('Asia/Kolkata')->format('d M H:i'); } catch (\Throwable $ex) { $when = (string) $wl->created_at; }
+                            @endphp
+                            <tr>
+                                <td class="text-nowrap">{{ $when }}</td>
+                                <td class="font-monospace">{{ $wl->to_number }}</td>
+                                <td class="font-monospace">{{ $wl->template_name }}</td>
+                                <td>
+                                    @if($wl->status === 'sent')<span class="badge bg-success">sent</span>
+                                    @else<span class="badge bg-danger">{{ $wl->status }}</span>@endif
+                                </td>
+                                <td style="max-width:420px;word-break:break-word;">{{ $short ?: '—' }}</td>
+                            </tr>
+                        @endforeach
+                        </tbody>
+                    </table>
+                </div>
+                @endif
             </div>
 
             <div class="mt-4 mini-info small">
@@ -556,7 +720,9 @@
                 <div class="col-md-3"><button class="btn btn-primary w-100" type="submit"><i class="bi bi-send me-2"></i>Send Test</button></div>
             </form>
             @if(session('fcm_test_result'))
-                @php($fcmTest = session('fcm_test_result'))
+                @php
+                    $fcmTest = session('fcm_test_result');
+                @endphp
                 <div class="alert {{ !empty($fcmTest['success']) ? 'alert-success' : 'alert-danger' }} mt-3"><strong>{{ !empty($fcmTest['success']) ? 'FCM Test Sent' : 'FCM Test Failed' }}</strong><br>{{ $fcmTest['message'] }}@if(!empty($fcmTest['device_user']))<br><small>Device user: {{ $fcmTest['device_user'] }}</small>@endif</div>
             @endif
             <div class="mt-4">
@@ -649,6 +815,7 @@ function toggleWaParams() {
     else if (value === 'gymxbook_member_renew') document.getElementById('waParamsRenew').classList.remove('d-none');
     else if (value === 'gymxbook_member_expired') document.getElementById('waParamsExpired').classList.remove('d-none');
     else if (value === 'gymxbook_otp' || value === 'otp') document.getElementById('waParamsOtp').classList.remove('d-none');
+    else if (value === 'gxb_user_welcome') document.getElementById('waParamsOwnerWelcome').classList.remove('d-none');
     else document.getElementById('waParamsCustom').classList.remove('d-none');
 }
 document.addEventListener('DOMContentLoaded', toggleWaParams);
@@ -657,7 +824,7 @@ document.addEventListener('DOMContentLoaded', toggleWaParams);
 const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
 const googleSetupButton = document.getElementById('setupGoogleAuth');
 if (googleSetupButton) googleSetupButton.addEventListener('click', async () => {
-    const res = await fetch('{{ route('admin.settings.google-auth.setup') }}', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, 'Accept': 'application/json' } });
+    const res = await fetch('{{ Route::has('admin.settings.google-auth.setup') ? route('admin.settings.google-auth.setup') : url('admin/settings/google-auth/setup') }}', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, 'Accept': 'application/json' } });
     const data = await res.json();
     if (!data.success) return alert(data.error || 'Could not set up Google Authenticator');
     document.getElementById('googleAuthSetup').classList.remove('d-none');
@@ -669,7 +836,7 @@ if (googleSetupButton) googleSetupButton.addEventListener('click', async () => {
 
 document.getElementById('confirmGoogleAuth')?.addEventListener('click', async () => {
     const code = document.getElementById('googleAuthCode').value;
-    const res = await fetch('{{ route('admin.settings.google-auth.confirm') }}', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+    const res = await fetch('{{ Route::has('admin.settings.google-auth.confirm') ? route('admin.settings.google-auth.confirm') : url('admin/settings/google-auth/confirm') }}', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
     const data = await res.json();
     if (!data.success) return alert(data.error || 'Invalid code');
     window.location.reload();
@@ -677,7 +844,7 @@ document.getElementById('confirmGoogleAuth')?.addEventListener('click', async ()
 
 document.getElementById('disableGoogleAuth')?.addEventListener('click', async () => {
     const code = document.getElementById('disableGoogleAuthCode').value;
-    const res = await fetch('{{ route('admin.settings.google-auth.disable') }}', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+    const res = await fetch('{{ Route::has('admin.settings.google-auth.disable') ? route('admin.settings.google-auth.disable') : url('admin/settings/google-auth/disable') }}', { method: 'POST', headers: { 'X-CSRF-TOKEN': csrf, 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
     const data = await res.json();
     if (!data.success) return alert(data.error || 'Invalid code');
     window.location.reload();

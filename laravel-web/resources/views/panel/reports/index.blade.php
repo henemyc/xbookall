@@ -100,6 +100,25 @@
             </div>
         </div>
 
+        <!-- New Joins vs Left -->
+        <div class="row g-3 mt-3">
+            <div class="col-12">
+                <div class="card">
+                    <div class="card-body">
+                        <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                            <h6 class="mb-0">New Joins vs Left (Last 12 Months)</h6>
+                            <div class="small text-muted">
+                                <span class="me-3"><span class="d-inline-block rounded-circle me-1" style="width:10px;height:10px;background:#16c784"></span>Joined</span>
+                                <span><span class="d-inline-block rounded-circle me-1" style="width:10px;height:10px;background:#6b7280"></span>Left</span>
+                                <span class="ms-3">Left this month: <strong id="leftThisMonth">{{ $leftThisMonth ?? 0 }}</strong></span>
+                            </div>
+                        </div>
+                        <canvas id="joinLeftChart" height="80"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div class="row g-3">
             <!-- New Members This Month -->
             <div class="col-md-6">
@@ -204,6 +223,7 @@
 <script>
     let incomeExpenseChartInstance = null;
     let attendanceChartInstance = null;
+    let joinLeftChartInstance = null;
 
     async function loadReportsData(month = null, year = null) {
         const loading = document.getElementById('reportsLoading');
@@ -322,6 +342,31 @@
         // Charts
         renderIncomeExpenseChart(data.incomeExpenseGraph || []);
         renderAttendanceChart(data.attendanceGraph || []);
+        renderJoinLeftChart(data.joinLeftGraph || []);
+        const leftEl = document.getElementById('leftThisMonth');
+        if (leftEl) leftEl.textContent = data.leftThisMonth ?? 0;
+    }
+
+    function renderJoinLeftChart(graphData) {
+        const ctx = document.getElementById('joinLeftChart');
+        if (!ctx) return;
+        if (joinLeftChartInstance) joinLeftChartInstance.destroy();
+
+        joinLeftChartInstance = new Chart(ctx, {
+            type: 'bar',
+            data: {
+                labels: graphData.map(d => d.label),
+                datasets: [
+                    { label: 'Joined', data: graphData.map(d => d.joined), backgroundColor: '#16c784', borderRadius: 6, maxBarThickness: 28 },
+                    { label: 'Left', data: graphData.map(d => d.left), backgroundColor: '#6b7280', borderRadius: 6, maxBarThickness: 28 }
+                ]
+            },
+            options: {
+                responsive: true,
+                plugins: { legend: { display: false } },
+                scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
+            }
+        });
     }
 
     function renderIncomeExpenseChart(graphData) {
@@ -397,8 +442,10 @@
         // If data already present from server, render charts
         const initialData = {
             incomeExpenseGraph: @json($incomeExpenseGraph ?? []),
-            attendanceGraph: @json($attendanceGraph ?? [])
+            attendanceGraph: @json($attendanceGraph ?? []),
+            joinLeftGraph: @json($joinLeftGraph ?? [])
         };
+        renderJoinLeftChart(initialData.joinLeftGraph);
 
         if (initialData.incomeExpenseGraph.length) {
             renderIncomeExpenseChart(initialData.incomeExpenseGraph);

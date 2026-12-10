@@ -129,6 +129,12 @@ class StaffRole extends Model
                 'events.edit' => 'Edit events',
                 'events.delete' => 'Delete events',
             ],
+            'Enquiries' => [
+                'enquiries.view' => 'View enquiries / leads',
+                'enquiries.create' => 'Add enquiries',
+                'enquiries.edit' => 'Follow-up, assign & convert enquiries',
+                'enquiries.delete' => 'Delete enquiries',
+            ],
             'Notices' => [
                 'notices.view' => 'View notices',
                 'notices.create' => 'Create notices',

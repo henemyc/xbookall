@@ -192,6 +192,7 @@ class AuthController extends BaseController
         $sourceDetail = trim($request->input('acquisition_detail', ''));
         $address = trim($request->input('address', ''));
         $city = trim($request->input('city', ''));
+        $referralCode = strtoupper(trim($request->input('referral_code', '')));
 
         if (!$businessName) return $this->error('Business name is required', 400);
         if (!$personalName) return $this->error('Your name is required', 400);
@@ -224,10 +225,30 @@ class AuthController extends BaseController
             return $this->error(PhoneIdentityService::DUPLICATE_MESSAGE, 400);
         }
 
+        // Referral code (optional) — reject clearly invalid / self codes before creating the account.
+        $referralSvc = app(\App\Services\ReferralService::class);
+
+        // Forgiving fallback: users often type the code into "Who referred you?" instead of the
+        // code box. If no code was sent but the free-text detail contains a real code, use it.
+        if ($referralCode === '' && $sourceDetail !== '' && preg_match('/\b([A-Z0-9]{6,12})\b/i', $sourceDetail, $mm)) {
+            $candidate = strtoupper($mm[1]);
+            if ($referralSvc->findReferrer($candidate)) {
+                $referralCode = $candidate;
+            }
+        }
+
+        if ($referralCode !== '') {
+            [$refOk, $refMsg] = $referralSvc->validateCode($referralCode, $phoneDigits, $email);
+            if (!$refOk) return $this->error($refMsg, 400);
+        }
+
         // Verify OTP (required for registration)
+        // Table has no updated_at; a verified row is acceptable while its OTP is still
+        // within the registration window (sent < 30 min ago).
         $otpCheck = OtpVerification::where('identifier', $phoneDigits)
             ->where('verified', true)
-            ->where('created_at', '>', now()->subMinutes(10))
+            ->where('created_at', '>', now()->subMinutes(30))
+            ->orderBy('created_at', 'desc')
             ->first();
 
         if (!$otpCheck) {
@@ -258,6 +279,7 @@ class AuthController extends BaseController
             if ($phoneDigits) Setting::setValue('company_phone', $phoneDigits, $user->id);
             if (!str_ends_with($email, '@gymxbook.temp')) Setting::setValue('company_email', $email, $user->id);
             if ($address !== '' || $city !== '') Setting::setValue('company_address', trim($address . ($address !== '' && $city !== '' ? ', ' : '') . $city), $user->id);
+            if ($city !== '') Setting::setValue('company_city', $city, $user->id);
 
             // All default gym data must use the new gym owner id, not Super Admin id 1.
             $gymParentId = (int) $user->id;
@@ -275,8 +297,9 @@ class AuthController extends BaseController
                 Locker::create(['parent_id' => $gymParentId, 'status' => 1, 'available' => true]);
             }
 
-            // Assign 7-day free trial + Bronze tier restrictions for new gyms.
-            $trialExpiry = now()->addDays(7);
+            // Guided trial: 10 base days, extendable to 21 by completing milestones
+            // (see TrialService). Bronze tier restrictions apply during trial.
+            $trialExpiry = app(\App\Services\TrialService::class)->start($user);
             $trialPlan = Subscription::where('interval', 'weekly')->first();
             $updateSubscription = [
                 'subscription_expire_date' => $trialExpiry->toDateString(),
@@ -331,11 +354,33 @@ class AuthController extends BaseController
             }
             $user->update($updateSubscription);
 
+            // Refer & Earn: link to referrer (pending until first paid plan).
+            $referralInfo = null;
+            if ($referralCode !== '') {
+                try {
+                    $ref = $referralSvc->attach($user, $referralCode);
+                    if ($ref) {
+                        $referrer = \App\Models\User::find($ref->referrer_user_id);
+                        $referralInfo = [
+                            'referrer_name' => $referrer ? (\App\Models\Setting::getValue('company_name', $referrer->id, $referrer->name) ?: $referrer->name) : null,
+                            'bonus_days'    => $referralSvc->settings()['referred_bonus_days'],
+                        ];
+                    }
+                } catch (\Throwable $e) { \Log::warning('Referral attach failed: ' . $e->getMessage()); }
+            }
+
             DB::commit();
 
             // Gym registration intentionally does not send the member welcome
             // WhatsApp template. Member welcome messages are sent only when a
             // Gym Owner creates a trainee/member account.
+            // It DOES send the gym-owner account confirmation (Hinglish) from
+            // the platform number. Failure here never affects registration.
+            try {
+                (new WhatsAppService())->sendOwnerWelcome($phoneDigits, $personalName, $businessName);
+            } catch (\Throwable $e) {
+                \Log::warning('Owner welcome WhatsApp skipped: ' . $e->getMessage());
+            }
 
             $this->ensureSanctumTokenTable();
             $token = $user->createToken('gymxbook-app')->plainTextToken;
@@ -356,6 +401,7 @@ class AuthController extends BaseController
                 'subscription_days_left' => $user->subscription_expire_date
                     ? (int) now()->diffInDays($user->subscription_expire_date, false)
                     : null,
+                'referral' => $referralInfo, // {referrer_name, bonus_days} when a code was linked
                 'message' => 'Registration successful',
             ], 'Registration successful', 201);
 
@@ -375,6 +421,80 @@ class AuthController extends BaseController
             $user->tokens()->delete();
         }
         return $this->success([], 'Logged out successfully');
+    }
+
+    /**
+     * Delete account (in-app, required by App Store 5.1.1(v) and Play policy).
+     *
+     * Soft delete: disables login immediately, revokes all API tokens and records
+     * the request time. Data is retained for a grace period so support can restore
+     * the account on request; after that it may be purged.
+     */
+    public function deleteAccount(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        if (!$user) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        $password = (string) $request->input('password', '');
+        if ($password === '') {
+            return $this->error('Password is required to delete your account', 400);
+        }
+        $valid = Hash::check($password, $user->password) || md5($password) === $user->password;
+        if (!$valid) {
+            return $this->error('Incorrect password', 400);
+        }
+
+        // Gym owner: PERMANENT deletion of the account and all gym data
+        // (App Store 5.1.1(v)). Phone/email become reusable immediately.
+        if ($user->type === 'admin') {
+            try {
+                $stats = app(\App\Services\GymPurgeService::class)->purge((int) $user->id);
+                \Log::info('Gym owner account hard-deleted', ['user_id' => $user->id, 'stats' => $stats]);
+                return $this->success([], 'Your account and all gym data have been permanently deleted');
+            } catch (\Throwable $e) {
+                \Log::error('Gym owner hard delete failed', ['user_id' => $user->id, 'error' => $e->getMessage()]);
+                return $this->error('Could not delete the account right now. Please try again or contact support.', 500);
+            }
+        }
+
+        // Staff: hard-delete the login (gym data they created stays with the gym).
+        if ($user->type === 'staff' || $user->type === 'trainer') {
+            DB::transaction(function () use ($user) {
+                $user->tokens()->delete();
+                foreach (['device_tokens', 'notification_preferences', 'web_login_tokens'] as $t) {
+                    if (Schema::hasTable($t)) {
+                        DB::table($t)->where('user_id', $user->id)->delete();
+                    }
+                }
+                if (Schema::hasTable('trainer_details')) {
+                    DB::table('trainer_details')->where('user_id', $user->id)->delete();
+                }
+                DB::table('users')->where('id', $user->id)->delete();
+            });
+            \Log::info('Staff account hard-deleted', ['user_id' => $user->id]);
+            return $this->success([], 'Your account has been deleted');
+        }
+
+        // Member: the record is the gym's business data (payments, attendance).
+        // Disable the login + remove push tokens; the gym can delete the record.
+        $update = ['is_active' => false];
+        if (Schema::hasColumn('users', 'deletion_requested_at')) {
+            $update['deletion_requested_at'] = now('Asia/Kolkata');
+        }
+        if (Schema::hasColumn('users', 'fcm_token')) {
+            $update['fcm_token'] = null;
+        }
+        DB::table('users')->where('id', $user->id)->update($update);
+        if (Schema::hasTable('device_tokens')) {
+            DB::table('device_tokens')->where('user_id', $user->id)->delete();
+        }
+        $user->tokens()->delete();
+
+        \Log::info('Member account login deleted', ['user_id' => $user->id, 'type' => $user->type]);
+
+        return $this->success([], 'Your account has been deleted');
     }
 
     /**
@@ -466,6 +586,16 @@ class AuthController extends BaseController
             $extra['staff_role'] = $user->staffRole;
             $extra['permissions'] = $user->staffPermissionKeys();
             $extra['gym_owner_id'] = (int) ($user->parent_id ?: 0);
+        }
+
+        // Guided trial state (checklist, earned days, ledger, phase). Also
+        // auto-awards milestones completed since the last check.
+        if (in_array($user->type, ['admin', 'owner', 'staff'], true)) {
+            try {
+                $extra['trial'] = app(\App\Services\TrialService::class)->progress($user);
+            } catch (\Throwable $e) {
+                \Log::warning('trial progress in /me failed: ' . $e->getMessage());
+            }
         }
 
         return $this->success(array_merge([
@@ -760,27 +890,16 @@ class AuthController extends BaseController
             return $this->error('OTP must be 6 digits', 400);
         }
 
+        // Always check the ENTERED code against the newest live OTP. (Previously a
+        // stale "verified" row was preferred, so any wrong code was accepted here and
+        // registration only failed at the final step.)
         $otpRecord = OtpVerification::where('identifier', $digits)
             ->where('expires_at', '>', now())
-            ->orderBy('verified', 'desc')
             ->orderBy('created_at', 'desc')
             ->first();
 
         if (!$otpRecord) {
-            $verified = OtpVerification::where('identifier', $digits)
-                ->where('verified', true)
-                ->where('created_at', '>', now()->subMinutes(10))
-                ->first();
-
-            if ($verified) {
-                return $this->success(['message' => 'Phone already verified', 'phone' => $digits, 'already_verified' => true]);
-            }
-
-            return $this->error('OTP expired or not found. Please request new OTP.', 400);
-        }
-
-        if ($otpRecord->verified) {
-            return $this->success(['message' => 'Phone already verified', 'phone' => $digits, 'already_verified' => true]);
+            return $this->error('OTP expired or not found. Please request a new OTP.', 400);
         }
 
         if ($otpRecord->attempts >= 5) {
@@ -791,6 +910,11 @@ class AuthController extends BaseController
         $valid = Hash::check($otp, $otpRecord->otp_hash);
         if (!$valid && $otpRecord->otp_plain === $otp) {
             $valid = true;
+        }
+
+        if ($valid && $otpRecord->verified) {
+            // Same correct code re-submitted (e.g. user went back a step).
+            return $this->success(['message' => 'Phone already verified', 'phone' => $digits, 'already_verified' => true]);
         }
 
         if ($valid) {
@@ -1002,7 +1126,7 @@ class AuthController extends BaseController
             if ($isFlutterLogin && in_array($user->type, ['admin', 'owner', 'staff'], true)) {
                 $this->ensureAppTrackingColumns();
                 if (Schema::hasColumn('users', 'last_app_opened_at')) $updates['last_app_opened_at'] = $now;
-                if (Schema::hasColumn('users', 'last_app_platform')) $updates['last_app_platform'] = $request->header('X-App-Platform', 'flutter');
+                if (Schema::hasColumn('users', 'last_app_platform')) $updates['last_app_platform'] = $this->appOs($request);
                 if (Schema::hasColumn('users', 'last_app_version')) $updates['last_app_version'] = $request->header('X-App-Version', '');
                 if (Schema::hasColumn('users', 'last_app_ip')) $updates['last_app_ip'] = $request->ip();
             }
@@ -1046,6 +1170,27 @@ class AuthController extends BaseController
         return $this->success([], 'App open tracked');
     }
 
+    /**
+     * Which OS the Flutter app is running on: 'ios' | 'android'.
+     * New builds send X-App-OS; older builds only send X-App-Platform=flutter,
+     * so fall back to the user agent (iOS Dart UA contains "CFNetwork"/"Darwin").
+     */
+    private function appOs(Request $request): string
+    {
+        $os = strtolower(trim((string) $request->header('X-App-OS', '')));
+        if (in_array($os, ['ios', 'android'], true)) {
+            return $os;
+        }
+        $ua = strtolower((string) $request->userAgent());
+        if (str_contains($ua, 'cfnetwork') || str_contains($ua, 'darwin') || str_contains($ua, 'iphone') || str_contains($ua, 'ios')) {
+            return 'ios';
+        }
+        if (str_contains($ua, 'android') || str_contains($ua, 'dart')) {
+            return 'android';
+        }
+        return strtolower((string) $request->header('X-App-Platform', 'flutter')) ?: 'flutter';
+    }
+
     private function markAppOpened(Request $request, User $user): void
     {
         if (!in_array($user->type, ['admin', 'owner', 'staff'])) {
@@ -1056,12 +1201,26 @@ class AuthController extends BaseController
             $this->ensureAppTrackingColumns();
             $user->forceFill([
                 'last_app_opened_at' => now('Asia/Kolkata'),
-                'last_app_platform' => $request->header('X-App-Platform', 'flutter'),
+                'last_app_platform' => $this->appOs($request),
                 'last_app_version' => $request->header('X-App-Version', ''),
                 'last_app_ip' => $request->ip(),
             ])->save();
         } catch (\Throwable $e) {
             \Log::warning('App open tracking failed: ' . $e->getMessage());
+        }
+
+        // One row per gym per day — feeds the "use the app on 7 different days"
+        // trial milestone. insertOrIgnore on a unique key, so repeat opens are free.
+        try {
+            $ownerId = $user->type === 'staff' && $user->parent_id ? (int) $user->parent_id : (int) $user->id;
+            \DB::table('app_open_days')->insertOrIgnore([
+                'owner_id'   => $ownerId,
+                'user_id'    => (int) $user->id,
+                'day'        => now('Asia/Kolkata')->toDateString(),
+                'created_at' => now(),
+            ]);
+        } catch (\Throwable $e) {
+            // Table arrives with the next System Update; never block app open.
         }
     }
 

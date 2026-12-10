@@ -61,6 +61,10 @@
         background: #fee2e2;
         color: #991b1b;
     }
+    .status-left {
+        background: #e5e7eb;
+        color: #374151;
+    }
     .modern-pagination {
         display: flex;
         justify-content: center;
@@ -193,6 +197,9 @@
                     <i class="bi bi-upload me-2"></i> Bulk Import{{ $bulkImportLimit > 0 ? ' (Max '.$bulkImportLimit.')' : '' }}
                 </button>
                 @endif
+                <button class="btn btn-outline-secondary px-3" style="border-radius:10px; font-weight:600;" onclick="openBulkLeave()" title="Mark long-expired members as Left in one go">
+                    <i class="bi bi-person-dash me-2"></i> Bulk Mark Left
+                </button>
                 <button class="btn btn-primary px-4" style="border-radius:10px; font-weight:600;" data-bs-toggle="modal" data-bs-target="#addMemberModal">
                     <i class="bi bi-plus-lg me-2"></i> Add Member
                 </button>
@@ -213,9 +220,10 @@
 
             <div class="d-flex gap-2">
                 <div class="btn-group" role="group">
-                    <button type="button" class="btn btn-sm btn-primary active" onclick="filterMembers('all', this)">All</button>
-                    <button type="button" class="btn btn-sm btn-outline-secondary" onclick="filterMembers('active', this)">Active</button>
-                    <button type="button" class="btn btn-sm btn-outline-secondary" onclick="filterMembers('expired', this)">Expired</button>
+                    <button type="button" class="btn btn-sm {{ ($status ?? '') === '' || ($status ?? '') === 'all' ? 'btn-primary active' : 'btn-outline-secondary' }}" onclick="filterMembers('all', this)">All</button>
+                    <button type="button" class="btn btn-sm {{ ($status ?? '') === 'active' ? 'btn-primary active' : 'btn-outline-secondary' }}" onclick="filterMembers('active', this)">Active</button>
+                    <button type="button" class="btn btn-sm {{ ($status ?? '') === 'expired' ? 'btn-primary active' : 'btn-outline-secondary' }}" onclick="filterMembers('expired', this)">Expired</button>
+                    <button type="button" class="btn btn-sm {{ ($status ?? '') === 'left' ? 'btn-primary active' : 'btn-outline-secondary' }}" onclick="filterMembers('left', this)" title="Members who left the gym (history kept)">Left</button>
                 </div>
             </div>
         </div>
@@ -282,7 +290,9 @@
                             </td>
                             
                             <td>
-                                @if($isActive)
+                                @if($member->type === \App\Models\User::TYPE_LEFT_MEMBER)
+                                    <span class="status-badge status-left" title="Left on {{ optional($member->traineeDetails?->left_at)->format('d M Y') }}">Left</span>
+                                @elseif($isActive)
                                     <span class="status-badge status-active">Active</span>
                                 @else
                                     <span class="status-badge status-expired">Expired</span>
@@ -319,6 +329,50 @@
     </div>
 </div>
 
+<!-- Bulk Mark as Left Modal -->
+<div class="modal fade" id="bulkLeaveModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content" style="border-radius:16px;">
+            <form method="POST" action="{{ route('panel.members.bulkLeave') }}" id="bulkLeaveForm">
+                @csrf
+                <div class="modal-header border-0 pb-0">
+                    <h5 class="modal-title fw-bold"><i class="bi bi-person-dash me-2 text-secondary"></i>Bulk Mark as Left</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="text-muted small mb-3">Move members whose membership expired long ago to the <strong>Left</strong> list. They are removed from member counts, their phone numbers become reusable, and all history is kept. Frozen members are skipped. You can Rejoin anyone later.</p>
+                    <label class="form-label fw-semibold">Expired more than</label>
+                    <div class="btn-group w-100 mb-3" role="group" id="bulkLeaveDays">
+                        @foreach([30, 60, 90, 120] as $d)
+                        <input type="radio" class="btn-check" name="days" id="bulkDays{{ $d }}" value="{{ $d }}" {{ $d === 60 ? 'checked' : '' }} onchange="bulkLeavePreview()">
+                        <label class="btn btn-outline-secondary" for="bulkDays{{ $d }}">{{ $d }} days</label>
+                        @endforeach
+                    </div>
+                    <label class="form-label fw-semibold">Reason (optional)</label>
+                    <select name="reason" class="form-select mb-3">
+                        <option value="">— Not specified —</option>
+                        <option value="no_time">No time / stopped coming</option>
+                        <option value="relocated">Relocated</option>
+                        <option value="other_gym">Joined another gym</option>
+                        <option value="financial">Financial</option>
+                        <option value="health">Health</option>
+                        <option value="other">Other</option>
+                    </select>
+                    <div id="bulkLeaveSummary" class="p-3 rounded border" style="background:#f9fafb;">
+                        <div class="text-muted small">Checking…</div>
+                    </div>
+                </div>
+                <div class="modal-footer border-0 pt-0">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-dark" id="bulkLeaveSubmit" disabled onclick="return confirm('Mark these members as Left? You can Rejoin them later from the Left list.')">
+                        <i class="bi bi-person-dash me-1"></i> Mark <span id="bulkLeaveCountBtn">0</span> as Left
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
 <!-- Add Member Modal -->
 <div class="modal fade" id="addMemberModal" tabindex="-1">
     <div class="modal-dialog modal-lg">
@@ -337,7 +391,16 @@
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">Phone <span class="text-danger">*</span></label>
-                        <input type="text" id="memberPhone" class="form-control" placeholder="10 digits" maxlength="10">
+                        <input type="text" id="memberPhone" class="form-control" placeholder="10 digits" maxlength="10" oninput="memberPhoneChanged()">
+                        {{-- Rejoin prompt: shown when this number belonged to a member who left this gym --}}
+                        <div id="memberRejoinBox" class="mt-2 p-2 rounded border small" style="display:none;background:#f9fafb;">
+                            <div><i class="bi bi-box-arrow-in-left me-1"></i><strong id="memberRejoinName"></strong> used this number and left on <span id="memberRejoinDate"></span>.</div>
+                            <div class="mt-1 d-flex gap-2">
+                                <button type="button" class="btn btn-sm btn-success" onclick="memberRejoin()"><i class="bi bi-arrow-counterclockwise me-1"></i>Rejoin with history</button>
+                                <button type="button" class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('memberRejoinBox').style.display='none'">Create new member</button>
+                            </div>
+                        </div>
+                        <div id="memberPhoneTaken" class="text-danger small mt-1" style="display:none;"></div>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">Email</label>
@@ -358,6 +421,11 @@
                         <label class="form-label">Address</label>
                         <input type="text" id="memberAddress" class="form-control" placeholder="Optional">
                     </div>
+                    <div class="col-md-4">
+                        <label class="form-label">City</label>
+                        {{-- Prefilled with the gym's city (Settings → Gym Profile); editable --}}
+                        <input type="text" id="memberCity" class="form-control" placeholder="Optional" value="{{ $gymCity ?? '' }}" data-default="{{ $gymCity ?? '' }}">
+                    </div>
                 </div>
 
                 <!-- Membership -->
@@ -368,9 +436,11 @@
                         <select id="memberPlan" class="form-select" onchange="calculateMember()">
                             <option value="">Select Plan</option>
                             @foreach($plans as $plan)
-                                <option value="{{ $plan->id }}" data-amount="{{ $plan->amount }}" data-package="{{ $plan->package }}">{{ $plan->title }} ₹{{ number_format($plan->amount) }}</option>
+                                @php $bonus = $plan->bonusDaysToday(); @endphp
+                                <option value="{{ $plan->id }}" data-amount="{{ $plan->amount }}" data-package="{{ $plan->package }}" data-bonus="{{ $bonus }}" data-offer="{{ $bonus ? $plan->offerText() : '' }}">{{ $plan->title }} ₹{{ number_format($plan->amount) }}{{ $bonus ? ' · 🎁 ' . $plan->offerText() : '' }}</option>
                             @endforeach
                         </select>
+                        <div id="memberOfferHint" class="small mt-1" style="display:none;color:#c2410c;font-weight:600"><i class="bi bi-gift-fill me-1"></i><span></span></div>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">Class</label>
@@ -699,9 +769,10 @@
         const p = String(packageValue || '').toLowerCase().trim();
         if (!p) return 1;
         const numberMatch = p.match(/(\d+)/);
+        // "half-yearly" contains "year" — check it first.
+        if (p.includes('half') || p.includes('6')) return numberMatch ? parseInt(numberMatch[1], 10) : 6;
         if (p.includes('year') || p.includes('annual') || p.includes('12')) return numberMatch ? parseInt(numberMatch[1], 10) : 12;
         if (p.includes('quarter') || p.includes('3')) return numberMatch ? parseInt(numberMatch[1], 10) : 3;
-        if (p.includes('half') || p.includes('6')) return numberMatch ? parseInt(numberMatch[1], 10) : 6;
         if (p.includes('week')) return 0;
         if (p.includes('day')) return 0;
         if (numberMatch && (p.includes('month') || p.includes('mon'))) return Math.max(1, parseInt(numberMatch[1], 10));
@@ -756,6 +827,17 @@
             } else {
                 expiryInput.value = addMonthsNoOverflow(startDate, months);
             }
+            // Plan offer: bonus days on top of the duration (server computes the same via PlanExpiry)
+            const bonus = parseInt(planOption?.dataset?.bonus || '0', 10);
+            const hint = document.getElementById('memberOfferHint');
+            if (bonus > 0 && expiryInput.value) {
+                const dt = new Date(expiryInput.value + 'T00:00:00');
+                dt.setDate(dt.getDate() + bonus);
+                expiryInput.value = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+                if (hint) { hint.style.display = ''; hint.querySelector('span').textContent = `${planOption.dataset.offer || ('+' + bonus + ' days free')} — included in expiry`; }
+            } else if (hint) {
+                hint.style.display = 'none';
+            }
         }
 
         const due = Math.max(0, total - paid);
@@ -770,6 +852,73 @@
         const el = document.getElementById(id);
         if (el) el.classList.toggle('is-invalid', invalid);
     }
+
+    // ── Phone check: duplicate / "member left — rejoin?" prompt ──
+    let memberPhoneTimer = null;
+    let memberRejoinId = null;
+    window.memberPhoneChanged = function() {
+        const box = document.getElementById('memberRejoinBox');
+        const taken = document.getElementById('memberPhoneTaken');
+        box.style.display = 'none'; taken.style.display = 'none'; memberRejoinId = null;
+        const phone = (document.getElementById('memberPhone')?.value || '').replace(/[^0-9]/g, '');
+        if (!/^[6-9][0-9]{9}$/.test(phone)) return;
+        clearTimeout(memberPhoneTimer);
+        memberPhoneTimer = setTimeout(async () => {
+            try {
+                const res = await fetch(`{{ route('panel.members.checkPhone') }}?phone=${phone}`, { headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } });
+                const data = await res.json();
+                if (data.available === false) {
+                    taken.textContent = data.message || 'This number is already registered.';
+                    taken.style.display = 'block';
+                } else if (data.left_member) {
+                    memberRejoinId = data.left_member.id;
+                    document.getElementById('memberRejoinName').textContent = data.left_member.name;
+                    document.getElementById('memberRejoinDate').textContent = data.left_member.left_at || '—';
+                    box.style.display = 'block';
+                }
+            } catch (e) { /* silent: server validates again on save */ }
+        }, 350);
+    };
+    window.memberRejoin = function() {
+        if (!memberRejoinId) return;
+        if (!confirm('Rejoin this member with their previous history? You can assign a new plan on the next screen.')) return;
+        const f = document.createElement('form');
+        f.method = 'POST';
+        f.action = `{{ url('/panel/members') }}/${memberRejoinId}/rejoin`;
+        f.innerHTML = '<input type="hidden" name="_token" value="{{ csrf_token() }}">';
+        document.body.appendChild(f);
+        f.submit();
+    };
+
+    // ---- Bulk Mark as Left ----
+    window.openBulkLeave = function() {
+        new bootstrap.Modal(document.getElementById('bulkLeaveModal')).show();
+        bulkLeavePreview();
+    };
+    window.bulkLeavePreview = async function() {
+        const days = document.querySelector('#bulkLeaveDays input:checked')?.value || 60;
+        const box = document.getElementById('bulkLeaveSummary');
+        const btn = document.getElementById('bulkLeaveSubmit');
+        box.innerHTML = '<div class="text-muted small">Checking…</div>';
+        btn.disabled = true;
+        try {
+            const res = await fetch(`{{ route('panel.members.bulkLeave.preview') }}?days=${days}`, { headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } });
+            const data = await res.json();
+            const n = data.count || 0;
+            document.getElementById('bulkLeaveCountBtn').textContent = n;
+            if (!n) {
+                box.innerHTML = `<div class="small"><i class="bi bi-check-circle text-success me-1"></i>No members expired more than ${days} days ago.</div>`;
+                return;
+            }
+            const rows = (data.members || []).slice(0, 8).map(m =>
+                `<div class="d-flex justify-content-between small py-1 border-bottom"><span>${m.name || ''}</span><span class="text-muted">exp. ${m.expiry}</span></div>`).join('');
+            const more = n > 8 ? `<div class="small text-muted pt-1">…and ${n - 8} more</div>` : '';
+            box.innerHTML = `<div class="fw-semibold mb-1">${n} member${n === 1 ? '' : 's'} will be marked as Left</div>${rows}${more}`;
+            btn.disabled = false;
+        } catch (e) {
+            box.innerHTML = '<div class="small text-danger">Could not load preview. Try again.</div>';
+        }
+    };
 
     async function submitMember() {
         ['memberName','memberPhone','memberPlan'].forEach(id => memberSetInvalid(id, false));
@@ -802,6 +951,7 @@
             gender: document.getElementById('memberGender')?.value || 'male',
             dob: document.getElementById('memberDob')?.value || '',
             address: (document.getElementById('memberAddress')?.value || '').trim(),
+            city: (document.getElementById('memberCity')?.value || '').trim(),
             membership_plan: planId,
             class_id: document.getElementById('memberClass')?.value || 0,
             trainer_assign: document.getElementById('memberTrainer')?.value || 0,
@@ -848,6 +998,7 @@
 
     function resetMemberModal() {
         ['memberName','memberPhone','memberEmail','memberDob','memberAddress'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        const cityEl = document.getElementById('memberCity'); if (cityEl) cityEl.value = cityEl.dataset.default || '';
         const plan = document.getElementById('memberPlan'); if (plan) plan.value = '';
         const cls = document.getElementById('memberClass'); if (cls) cls.value = '0';
         const trainer = document.getElementById('memberTrainer'); if (trainer) trainer.value = '0';

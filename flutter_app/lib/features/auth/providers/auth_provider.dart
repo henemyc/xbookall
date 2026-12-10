@@ -42,6 +42,9 @@ class AuthNotifier extends StateNotifier<AuthState> {
   final ApiClient _api;
   late final StreamSubscription<void> _authExpiredSubscription;
 
+  /// Set by register() when the account was linked to a referrer: {referrer_name, bonus_days}.
+  Map<String, dynamic>? lastRegistrationReferral;
+
   AuthNotifier(this._api) : super(AuthState(isLoading: true)) {
     _authExpiredSubscription = ApiClient.authExpired.listen((_) async {
       await SecureStorage.clearAuthSession(notice: 'Your session expired. Please login again.');
@@ -359,10 +362,12 @@ return 'Invalid phone or password';
     String? city,
     required String acquisitionSource,
     String? acquisitionDetail,
+    String? referralCode,
   }) async {
     try {
       state = state.copyWith(isLoading: true, error: null);
       final res = await _api.register(
+        referralCode: referralCode,
         businessName: businessName,
         name: name,
         email: email,
@@ -377,6 +382,9 @@ return 'Invalid phone or password';
       // Backend returns token on success (same as login)
       final bool isSuccess = (res['success'] == true) ||
           (res['token'] != null || res['api_token'] != null || res['access_token'] != null);
+
+      // {referrer_name, bonus_days} when a referral code was linked — shown once after signup.
+      lastRegistrationReferral = res['referral'] is Map ? Map<String, dynamic>.from(res['referral']) : null;
 
       if (isSuccess) {
         // Extract token (same logic as login)

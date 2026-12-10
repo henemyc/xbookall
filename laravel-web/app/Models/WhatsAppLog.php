@@ -11,7 +11,9 @@ class WhatsAppLog extends Model
 
     protected $fillable = [
         'parent_id',
+        'sender_phone_number_id',
         'to_number',
+        'to_name',
         'template_name',
         'message',
         'message_id',

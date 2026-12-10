@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\BrandedApp;
 use App\Models\Setting;
 use App\Models\User;
 use App\Support\PlatformMaintenance;
@@ -14,10 +15,36 @@ class SettingsController extends BaseController
     public function appUpdate(Request $request): JsonResponse
     {
         $currentVersion = $this->cleanVersion($request->get('current_version', '0.0.0'));
-        $latestVersion = $this->cleanVersion(Setting::getValue('app_version', 1, '1.2.4'));
-        $downloadUrl = Setting::getValue('app_download_url', 1, '');
-        $forceUpdate = Setting::getValue('force_update', 1, '0') == '1';
-        $message = Setting::getValue('update_message', 1, 'A new version of GymXBook is available.');
+
+        // Custom branded (white-label) builds send their package name so they
+        // get their own version/link and are NOT affected by the default
+        // GymXBook app update settings.
+        // Already-delivered branded builds do NOT send a package name, but they
+        // do send the Bearer token — so we also resolve via the logged-in gym
+        // owner's "Branded App" assignment (Super Admin → Gyms).
+        $package = $request->get('package_name') ?: $request->header('X-App-Package', '');
+        $branded = BrandedApp::resolve($package, $this->userFromBearerToken($request));
+
+        if ($branded) {
+            $latestVersion = $this->cleanVersion($branded->app_version);
+            $downloadUrl = (string) ($branded->download_url ?? '');
+            $forceUpdate = (bool) $branded->force_update;
+            $message = $branded->update_message ?: ('A new version of ' . $branded->name . ' is available.');
+        } elseif ($this->isIos($request)) {
+            // iOS has its own release cadence (App Store review) and its own
+            // store link, so it is controlled separately in Super Admin → Settings.
+            // Fallbacks: version → Android version, link → App Store, force → off.
+            $androidVersion = Setting::getValue('app_version', 1, '1.2.4');
+            $latestVersion = $this->cleanVersion(Setting::getValue('ios_app_version', 1, '') ?: $androidVersion);
+            $downloadUrl = Setting::getValue('ios_app_download_url', 1, '') ?: 'https://apps.apple.com/app/id6831729001';
+            $forceUpdate = Setting::getValue('ios_force_update', 1, '0') == '1';
+            $message = Setting::getValue('ios_update_message', 1, '') ?: Setting::getValue('update_message', 1, 'A new version of GymXBook is available.');
+        } else {
+            $latestVersion = $this->cleanVersion(Setting::getValue('app_version', 1, '1.2.4'));
+            $downloadUrl = Setting::getValue('app_download_url', 1, '');
+            $forceUpdate = Setting::getValue('force_update', 1, '0') == '1';
+            $message = Setting::getValue('update_message', 1, 'A new version of GymXBook is available.');
+        }
 
         return $this->success([
             'current_version' => $currentVersion,
@@ -26,8 +53,21 @@ class SettingsController extends BaseController
             'force_update' => $forceUpdate,
             'update_url' => $downloadUrl,
             'message' => $message,
+            'platform' => $this->isIos($request) ? 'ios' : 'android',
+            'branded' => $branded ? true : false,
+            'package_name' => BrandedApp::normalizePackage($package),
             'maintenance' => PlatformMaintenance::status(),
         ]);
+    }
+
+    /** iOS detection: X-App-OS header (new builds), ?platform=ios, or Apple user agent. */
+    private function isIos(Request $request): bool
+    {
+        $os = strtolower(trim((string) ($request->header('X-App-OS') ?: $request->get('platform', ''))));
+        if ($os === 'ios') return true;
+        if ($os === 'android') return false;
+        $ua = strtolower((string) $request->userAgent());
+        return str_contains($ua, 'cfnetwork') || str_contains($ua, 'darwin') || str_contains($ua, 'iphone');
     }
 
     public function acquisitionSources(Request $request): JsonResponse
@@ -40,6 +80,28 @@ class SettingsController extends BaseController
         return $this->success([
             'maintenance' => PlatformMaintenance::status(),
         ]);
+    }
+
+    /**
+     * /app-update is a public route, but the Flutter client still attaches its
+     * Sanctum bearer token. Resolve the user from it without failing the request.
+     */
+    private function userFromBearerToken(Request $request): ?User
+    {
+        try {
+            if ($user = $request->user('sanctum')) {
+                return $user;
+            }
+            $token = $request->bearerToken();
+            if (!$token) {
+                return null;
+            }
+            $access = \Laravel\Sanctum\PersonalAccessToken::findToken($token);
+            $user = $access?->tokenable;
+            return $user instanceof User ? $user : null;
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     private function cleanVersion($version): string
@@ -128,6 +190,7 @@ class SettingsController extends BaseController
             'company_phone'   => Setting::getValue('company_phone', $pid, ''),
             'company_email'   => Setting::getValue('company_email', $pid, ''),
             'company_address' => Setting::getValue('company_address', $pid, ''),
+            'company_city'    => Setting::gymCity($this->getParentId() ?: $pid),
             'company_website' => Setting::getValue('company_website', $pid, ''),
             'company_logo'    => Setting::getValue('company_logo', $pid, ''),
         ];
@@ -140,7 +203,7 @@ class SettingsController extends BaseController
         $currentUser = $this->currentUser();
         $pid = $currentUser ? (int)$currentUser->id : 0;
 
-        $fields = ['company_name', 'company_phone', 'company_email', 'company_address', 'company_website', 'company_logo'];
+        $fields = ['company_name', 'company_phone', 'company_email', 'company_address', 'company_city', 'company_website', 'company_logo'];
 
         foreach ($fields as $field) {
             if ($request->has($field)) {

@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Panel\PanelAuthController;
+use App\Http\Controllers\Panel\PanelRegisterController;
 use App\Http\Controllers\Panel\PanelMemberController;
 use App\Http\Controllers\Panel\PanelAttendanceController;
 use App\Http\Controllers\Panel\PanelInvoiceController;
@@ -34,7 +35,16 @@ use App\Http\Controllers\WebLoginController;
 // Auth
 Route::get('/login', [PanelAuthController::class, 'showLogin'])->name('panel.login');
 Route::post('/login', [PanelAuthController::class, 'login'])->middleware('throttle:5,1');
+Route::post('/login/otp/send', [PanelAuthController::class, 'sendLoginOtp'])->middleware('throttle:5,1')->name('panel.login.otp.send');
+Route::post('/login/otp/verify', [PanelAuthController::class, 'verifyLoginOtp'])->middleware('throttle:10,1')->name('panel.login.otp.verify');
 Route::post('/logout', [PanelAuthController::class, 'logout'])->name('panel.logout');
+
+// Gym owner self-registration (same flow as the app onboarding)
+Route::get('/register', [PanelRegisterController::class, 'show'])->name('panel.register');
+Route::post('/register', [PanelRegisterController::class, 'register'])->middleware('throttle:5,10')->name('panel.register.submit');
+Route::post('/register/otp/send', [PanelRegisterController::class, 'sendOtp'])->middleware('throttle:5,15')->name('panel.register.otp.send');
+Route::post('/register/otp/verify', [PanelRegisterController::class, 'verifyOtp'])->middleware('throttle:10,15')->name('panel.register.otp.verify');
+Route::post('/register/referral/validate', [PanelRegisterController::class, 'validateReferral'])->middleware('throttle:20,1')->name('panel.register.referral.validate');
 Route::get('/login/qr-token', [WebLoginController::class, 'create'])->name('panel.login.qr.token');
 Route::get('/login/qr-status', [WebLoginController::class, 'status'])->name('panel.login.qr.status');
 
@@ -75,6 +85,7 @@ Route::middleware(['panel'])->group(function () {
     // Members
     Route::get('/members', [PanelMemberController::class, 'index'])->middleware('staff.permission:members.view')->name('panel.members.index');
     Route::get('/members/create', [PanelMemberController::class, 'create'])->middleware('staff.permission:members.create')->name('panel.members.create');
+    Route::get('/members/check-phone', [PanelMemberController::class, 'checkPhone'])->middleware('staff.permission:members.view')->name('panel.members.checkPhone');
     Route::get('/members/import/template', [PanelMemberController::class, 'importTemplate'])->middleware('staff.permission:members.create')->name('panel.members.import.template');
     Route::post('/members/import', [PanelMemberController::class, 'importMembers'])->middleware('staff.permission:members.create')->name('panel.members.import');
     Route::post('/members', [PanelMemberController::class, 'store'])->middleware('staff.permission:members.create')->name('panel.members.store');
@@ -83,6 +94,10 @@ Route::middleware(['panel'])->group(function () {
     Route::put('/members/{id}', [PanelMemberController::class, 'update'])->middleware('staff.permission:members.edit')->name('panel.members.update');
     Route::delete('/members/{id}', [PanelMemberController::class, 'destroy'])->middleware('staff.permission:members.delete')->name('panel.members.destroy');
     Route::delete('/members/{id}/freeze/{freezeId}', [PanelMemberController::class, 'deleteFreeze'])->middleware('staff.permission:members.freeze')->name('panel.members.deleteFreeze');
+    Route::get('/members/bulk-leave', [PanelMemberController::class, 'bulkLeave'])->middleware('staff.permission:members.edit')->name('panel.members.bulkLeave.preview');
+    Route::post('/members/bulk-leave', [PanelMemberController::class, 'bulkLeave'])->middleware('staff.permission:members.edit')->name('panel.members.bulkLeave');
+    Route::post('/members/{id}/leave', [PanelMemberController::class, 'leave'])->middleware('staff.permission:members.edit')->name('panel.members.leave');
+    Route::post('/members/{id}/rejoin', [PanelMemberController::class, 'rejoin'])->middleware('staff.permission:members.edit')->name('panel.members.rejoin');
 
     // Attendance
     Route::get('/attendance', [PanelAttendanceController::class, 'index'])->middleware('staff.permission:attendance.view')->name('panel.attendance.index');
@@ -132,6 +147,18 @@ Route::middleware(['panel'])->group(function () {
     Route::put('/expenses/{id}', [PanelExpenseController::class, 'update'])->middleware('staff.permission:expenses.edit')->name('panel.expenses.update');
     Route::delete('/expenses/{id}', [PanelExpenseController::class, 'destroy'])->middleware('staff.permission:expenses.delete')->name('panel.expenses.destroy');
 
+    // Enquiries / leads (all plans)
+    Route::get('/enquiries', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'index'])->middleware('staff.permission:enquiries.view')->name('panel.enquiries.index');
+    Route::get('/enquiries/board', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'board'])->middleware('staff.permission:enquiries.view')->name('panel.enquiries.board');
+    Route::post('/enquiries', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'store'])->middleware('staff.permission:enquiries.create')->name('panel.enquiries.store');
+    Route::post('/enquiries/bulk', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'bulk'])->middleware('staff.permission:enquiries.edit')->name('panel.enquiries.bulk');
+    Route::get('/enquiries/{id}', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'show'])->middleware('staff.permission:enquiries.view')->name('panel.enquiries.show');
+    Route::put('/enquiries/{id}', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'update'])->middleware('staff.permission:enquiries.edit')->name('panel.enquiries.update');
+    Route::delete('/enquiries/{id}', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'destroy'])->middleware('staff.permission:enquiries.delete')->name('panel.enquiries.destroy');
+    Route::post('/enquiries/{id}/followup', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'followup'])->middleware('staff.permission:enquiries.edit')->name('panel.enquiries.followup');
+    Route::post('/enquiries/{id}/status', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'status'])->middleware('staff.permission:enquiries.edit')->name('panel.enquiries.status');
+    Route::post('/enquiries/{id}/assign', [\App\Http\Controllers\Panel\PanelEnquiryController::class, 'assign'])->middleware('staff.permission:enquiries.edit')->name('panel.enquiries.assign');
+
     // Notices
     Route::get('/notices', [PanelNoticeController::class, 'index'])->middleware('staff.permission:notices.view')->name('panel.notices.index');
     Route::get('/notices/create', [PanelNoticeController::class, 'create'])->middleware('staff.permission:notices.create')->name('panel.notices.create');
@@ -176,6 +203,9 @@ Route::middleware(['panel'])->group(function () {
     Route::get('/subscription', [PanelSubscriptionController::class, 'index'])->middleware('staff.permission:subscription.view')->name('panel.subscription.index');
     Route::post('/subscription/payment', [PanelSubscriptionController::class, 'createPayment'])->middleware('staff.permission:subscription.pay')->name('panel.subscription.createPayment');
     Route::get('/subscription/verify', [PanelSubscriptionController::class, 'verifyPayment'])->middleware('staff.permission:subscription.view')->name('panel.subscription.verify');
+
+    // Refer & Earn (gym owner only)
+    Route::get('/refer-earn', [\App\Http\Controllers\Panel\PanelReferralController::class, 'index'])->name('panel.referral.index');
 
     // Transactions
     Route::get('/transactions', [PanelTransactionController::class, 'index'])->middleware('staff.permission:transactions.view')->name('panel.transactions.index');

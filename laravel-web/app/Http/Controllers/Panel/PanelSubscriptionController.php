@@ -53,6 +53,7 @@ class PanelSubscriptionController extends BaseController
             $isExpired = $daysLeft < 0;
         }
 
+        SubscriptionOrder::expireStaleLinks();
         $orders = SubscriptionOrder::whereIn('parent_id', $parentIds)
             ->with(['plan', 'tier', 'tierPrice'])
             ->orderBy('created_at', 'desc')
@@ -105,9 +106,9 @@ class PanelSubscriptionController extends BaseController
             : now();
 
         $interval = strtolower(trim($interval));
+        if (str_contains($interval, 'half') || str_contains($interval, '6')) return $base->addMonths(6)->toDateString(); // before 'year'
         if (str_contains($interval, 'year') || str_contains($interval, '12')) return $base->addMonths(12)->toDateString();
         if (str_contains($interval, 'quarter') || str_contains($interval, '3')) return $base->addMonths(3)->toDateString();
-        if (str_contains($interval, 'half') || str_contains($interval, '6')) return $base->addMonths(6)->toDateString();
         return $base->addMonth()->toDateString();
     }
 }

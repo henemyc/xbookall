@@ -14,12 +14,26 @@ class AuthOnboardingGate extends StatefulWidget {
   State<AuthOnboardingGate> createState() => _AuthOnboardingGateState();
 }
 
+/// Persisted answer to "Who are you?" on first launch.
+/// owner → product onboarding + registration available; member/staff → login only.
+class UserRoleChoice {
+  static const key = 'user_role_choice_v1';
+  static const owner = 'owner';
+  static const member = 'member';
+  static const staff = 'staff';
+
+  static Future<String?> get() async => (await SharedPreferences.getInstance()).getString(key);
+  static Future<void> set(String role) async => (await SharedPreferences.getInstance()).setString(key, role);
+  static Future<void> clear() async => (await SharedPreferences.getInstance()).remove(key);
+}
+
 class _AuthOnboardingGateState extends State<AuthOnboardingGate> {
   // Bumped to v2 so the redesigned onboarding shows again for existing installs.
   static const _seenKey = 'has_seen_auth_onboarding_v2';
   final _controller = PageController();
   bool _checking = true;
   bool _showLanding = false;
+  String? _role;
   int _page = 0;
 
   final _pages = const [
@@ -67,9 +81,12 @@ class _AuthOnboardingGateState extends State<AuthOnboardingGate> {
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     final seen = prefs.getBool(_seenKey) ?? false;
+    final role = prefs.getString(UserRoleChoice.key);
     setState(() {
       _checking = false;
-      _showLanding = seen;
+      _role = role;
+      // Members / staff never see the owner product tour.
+      _showLanding = role != null && (role != UserRoleChoice.owner || seen);
     });
   }
 
@@ -77,6 +94,23 @@ class _AuthOnboardingGateState extends State<AuthOnboardingGate> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_seenKey, true);
     if (mounted) setState(() => _showLanding = true);
+  }
+
+  Future<void> _pickRole(String role) async {
+    await UserRoleChoice.set(role);
+    final prefs = await SharedPreferences.getInstance();
+    final seen = prefs.getBool(_seenKey) ?? false;
+    if (!mounted) return;
+    setState(() {
+      _role = role;
+      _page = 0;
+      _showLanding = role != UserRoleChoice.owner || seen;
+    });
+  }
+
+  Future<void> _changeRole() async {
+    await UserRoleChoice.clear();
+    if (mounted) setState(() { _role = null; _showLanding = false; _page = 0; });
   }
 
   @override
@@ -88,7 +122,8 @@ class _AuthOnboardingGateState extends State<AuthOnboardingGate> {
   @override
   Widget build(BuildContext context) {
     if (_checking) return Scaffold(body: Center(child: CircularProgressIndicator(color: AppTheme.brand)));
-    if (_showLanding) return const AuthLandingScreen();
+    if (_role == null) return _RoleSelectScreen(onPick: _pickRole);
+    if (_showLanding) return AuthLandingScreen(role: _role!, onChangeRole: _changeRole);
 
     final t = context.tokens;
     final isLast = _page == _pages.length - 1;
@@ -235,7 +270,7 @@ class _AuthOnboardingGateState extends State<AuthOnboardingGate> {
   }
 
   Widget _audienceChip(String label, int index) {
-    icons = [Icons.storefront_rounded, Icons.group_rounded, Icons.fitness_center_rounded, Icons.support_agent_rounded];
+    const icons = [Icons.storefront_rounded, Icons.group_rounded, Icons.fitness_center_rounded, Icons.support_agent_rounded];
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
       decoration: BoxDecoration(color: context.tokens.surface, borderRadius: BorderRadius.circular(30), border: Border.all(color: context.tokens.border), boxShadow: context.subtleShadow),
@@ -363,4 +398,111 @@ class _OnboardingPage {
     this.audience,
     this.feature,
   });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  First launch: "Who are you?"  — owner / member / staff
+// ─────────────────────────────────────────────────────────────────────────────
+class _RoleSelectScreen extends StatefulWidget {
+  final ValueChanged<String> onPick;
+  const _RoleSelectScreen({required this.onPick});
+
+  @override
+  State<_RoleSelectScreen> createState() => _RoleSelectScreenState();
+}
+
+class _RoleSelectScreenState extends State<_RoleSelectScreen> {
+  String? _selected;
+  bool _busy = false;
+
+  static const _roles = [
+    (UserRoleChoice.owner, 'Gym Owner', 'I run a gym and want to manage members, payments and attendance.', Icons.storefront_rounded, Color(0xFFFF6B2C)),
+    (UserRoleChoice.member, 'Gym Member', 'I work out at a gym that uses GymXBook — attendance, plans and progress.', Icons.fitness_center_rounded, Color(0xFF3B82F6)),
+    (UserRoleChoice.staff, 'Gym Staff / Trainer', 'I work at a gym and manage members or sessions on the owner\'s behalf.', Icons.badge_rounded, Color(0xFF8B5CF6)),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.tokens;
+    return Scaffold(
+      backgroundColor: t.bg,
+      body: Stack(children: [
+        Positioned(top: -70, right: -50, child: _glow(230, AppTheme.brand.withOpacity(.22))),
+        Positioned(bottom: -90, left: -60, child: _glow(240, AppTheme.brandDeep.withOpacity(.16))),
+        SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Container(width: 46, height: 46, padding: const EdgeInsets.all(7), decoration: BoxDecoration(gradient: AppTheme.fireGradient, borderRadius: BorderRadius.circular(15)), child: Image.asset('assets/images/gymxbook_foreground_logo.png')),
+                const SizedBox(width: 10),
+                Text('GymXBook', style: GoogleFonts.spaceGrotesk(color: t.text, fontWeight: FontWeight.w700, fontSize: 21, letterSpacing: -.5)),
+              ]),
+              const SizedBox(height: 36),
+              _Reveal(delayMs: 40, child: Text('Welcome!\nTell us who you are', style: GoogleFonts.spaceGrotesk(color: t.text, fontSize: 30, height: 1.05, fontWeight: FontWeight.w700, letterSpacing: -1.1))),
+              const SizedBox(height: 8),
+              _Reveal(delayMs: 100, child: Text('We\'ll set up the app for the way you use the gym.', style: GoogleFonts.poppins(color: t.textSecondary, fontSize: 13.5, height: 1.5))),
+              const SizedBox(height: 26),
+              ...List.generate(_roles.length, (i) {
+                final r = _roles[i];
+                final sel = _selected == r.$1;
+                return _Reveal(
+                  delayMs: 160 + i * 70,
+                  offset: 18,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Pressable(
+                      radius: 20,
+                      onTap: () => setState(() => _selected = r.$1),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: sel ? r.$5.withOpacity(.08) : t.surface,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: sel ? r.$5 : t.border, width: sel ? 1.6 : 1),
+                          boxShadow: sel ? [BoxShadow(color: r.$5.withOpacity(.18), blurRadius: 18, offset: const Offset(0, 8), spreadRadius: -6)] : context.subtleShadow,
+                        ),
+                        child: Row(children: [
+                          Container(
+                            width: 50, height: 50,
+                            decoration: BoxDecoration(color: r.$5.withOpacity(.12), borderRadius: BorderRadius.circular(16)),
+                            child: Icon(r.$4, color: r.$5, size: 26),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text(r.$2, style: GoogleFonts.poppins(color: t.text, fontSize: 15.5, fontWeight: FontWeight.w700)),
+                            const SizedBox(height: 3),
+                            Text(r.$3, style: GoogleFonts.poppins(color: t.textSecondary, fontSize: 12, height: 1.4)),
+                          ])),
+                          const SizedBox(width: 8),
+                          AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            width: 24, height: 24,
+                            decoration: BoxDecoration(shape: BoxShape.circle, color: sel ? r.$5 : Colors.transparent, border: Border.all(color: sel ? r.$5 : t.borderStrong, width: 1.6)),
+                            child: sel ? const Icon(Icons.check_rounded, size: 15, color: Colors.white) : null,
+                          ),
+                        ]),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+              const Spacer(),
+              FireButton(
+                label: 'Continue',
+                icon: Icons.arrow_forward_rounded,
+                loading: _busy,
+                onPressed: _selected == null || _busy ? null : () { setState(() => _busy = true); widget.onPick(_selected!); },
+              ),
+              const SizedBox(height: 10),
+              Center(child: Text('You can change this later from the login screen.', style: GoogleFonts.poppins(color: t.textTertiary, fontSize: 11))),
+            ]),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _glow(double size, Color color) => Container(width: size, height: size, decoration: BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [color, color.withOpacity(0)])));
 }

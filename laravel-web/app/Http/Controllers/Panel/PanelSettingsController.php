@@ -26,6 +26,7 @@ class PanelSettingsController extends BaseController
             'company_phone' => Setting::getValue('company_phone', $pid, ''),
             'company_email' => Setting::getValue('company_email', $pid, ''),
             'company_address' => Setting::getValue('company_address', $pid, ''),
+            'company_city' => Setting::gymCity($pid),
             'company_website' => Setting::getValue('company_website', $pid, ''),
         ] : [];
 
@@ -51,10 +52,11 @@ class PanelSettingsController extends BaseController
             'company_phone' => 'nullable|string|max:20',
             'company_email' => 'nullable|email|max:255',
             'company_address' => 'nullable|string|max:500',
+            'company_city' => 'nullable|string|max:100',
             'company_website' => 'nullable|url|max:255',
         ]);
 
-        $fields = ['company_name', 'company_phone', 'company_email', 'company_address', 'company_website'];
+        $fields = ['company_name', 'company_phone', 'company_email', 'company_address', 'company_city', 'company_website'];
 
         foreach ($fields as $field) {
             if ($request->has($field)) {

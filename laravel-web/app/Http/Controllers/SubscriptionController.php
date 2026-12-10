@@ -90,11 +90,24 @@ class SubscriptionController extends BaseController
                             ];
                         })->values(),
                         'card_features' => $cardFeaturesByTier[$tier->id] ?? [],
-                        'prices' => $tier->prices->map(function ($price) use ($discountForTier, $code) {
+                        'prices' => $tier->prices->map(function ($price) use ($code, $trialOffer, $tier) {
                             $original = (float) $price->price;
+                            $months = max(1, (int) $price->duration_months);
+                            // Task 59: percent "first-year" offer on 12-month prices, flat ₹ on shorter ones.
+                            $discountForTier = $this->trialDiscountAmount($trialOffer, $code, $months, $original);
                             $hasDiscount = $discountForTier > 0;
-                            $discounted = $hasDiscount ? max(0, $original - $discountForTier) : $original;
+                            $discounted = $hasDiscount ? max(1, round($original - $discountForTier, 2)) : $original;
+                            // Annual-first helpers for the paywall UI
+                            $monthly = $tier->prices->firstWhere('duration_months', 1);
+                            $monthlyPrice = $monthly ? (float) $monthly->price : null;
+                            $perMonth = round(($hasDiscount ? $discounted : $original) / $months, 0);
+                            $annualSaving = ($monthlyPrice && $months >= 12) ? max(0, round($monthlyPrice * $months - $original, 0)) : 0;
+                            $freeMonths = ($monthlyPrice && $months >= 12 && $monthlyPrice > 0) ? (int) floor($annualSaving / $monthlyPrice) : 0;
                             return [
+                                'per_month' => $perMonth,
+                                'annual_saving' => $annualSaving,
+                                'free_months_text' => $freeMonths > 0 ? ($freeMonths . ' month' . ($freeMonths == 1 ? '' : 's') . ' free') : null,
+                                'is_default' => $months >= 12,
                                 'id' => $price->id,
                                 'billing_cycle' => $price->billing_cycle,
                                 'duration_months' => $price->duration_months,
@@ -104,7 +117,11 @@ class SubscriptionController extends BaseController
                                 'discount_amount' => $hasDiscount ? $discountForTier : 0,
                                 'has_trial_discount' => $hasDiscount,
                                 'strike_price' => $price->strike_price === null ? null : (float) $price->strike_price,
-                                'discount_text' => $hasDiscount ? ('Trial Offer: Rs ' . $discountForTier . ' OFF') : $price->discount_text,
+                                'discount_text' => $hasDiscount
+                                    ? ($months >= 12 && !empty($trialOffer['percent'])
+                                        ? ('Trial Offer: ' . $trialOffer['percent'] . '% OFF first year')
+                                        : ('Trial Offer: Rs ' . $discountForTier . ' OFF'))
+                                    : $price->discount_text,
                                 'is_active' => (bool) $price->is_active,
                                 'sort_order' => $price->sort_order,
                             ];
@@ -155,6 +172,20 @@ class SubscriptionController extends BaseController
             'is_expired' => $isExpired,
             'subscription_expire_date' => $expiry ? \Carbon\Carbon::parse($expiry)->toDateString() : null,
             'trial_offer' => $trialOffer,
+            // Task 59 paywall extras: honest social proof + annual-first default + value ledger.
+            'live_gyms' => $this->liveGymCount(),
+            'default_duration_months' => 12,
+            // Super-admin WhatsApp number → "Help me choose a plan" card (hidden if empty)
+            'support_phone' => preg_replace('/\D/', '', (string) \App\Models\Setting::getValue('support_phone', 1, '')),
+            // Phase/ledger for trial gyms AND expired paid gyms (soft landing); null while a paid plan is active.
+            'trial' => (function () use ($user) {
+                try {
+                    $svc = app(\App\Services\TrialService::class);
+                    return $svc->phase($user) === 'paid' ? null : $svc->progress($user);
+                } catch (\Throwable $e) {
+                    return null;
+                }
+            })(),
             'default_gateway' => $gateway ? [
                 'key' => $gateway->gateway_key,
                 'name' => $gateway->name,
@@ -246,13 +277,12 @@ class SubscriptionController extends BaseController
             $originalAmount = round((float) $tierPrice->price, 2);
             $amount = $originalAmount;
 
-            // Apply trial discount if active
+            // Apply trial discount if active (Task 59: % on 12-month, flat ₹ on shorter)
             if ($trialOffer && ($trialOffer['is_active'] ?? false)) {
                 $code = strtolower($tier->code ?? '');
-                $discounts = $trialOffer['discounts'] ?? [];
-                $discountAmount = $discounts[$code] ?? 0;
+                $discountAmount = $this->trialDiscountAmount($trialOffer, $code, (int) $tierPrice->duration_months, $originalAmount);
                 if ($discountAmount > 0) {
-                    $amount = max(1, $originalAmount - $discountAmount);
+                    $amount = max(1, round($originalAmount - $discountAmount, 2));
                 }
             }
 
@@ -278,19 +308,28 @@ class SubscriptionController extends BaseController
 
         if ($amount < 1) return $this->error('Invalid payment amount', 400);
 
+        // Close any of this user's links that have passed the 24h validity window.
+        SubscriptionOrder::expireStaleLinks((int) $user->id);
+
+        $linkTtlHours = SubscriptionOrder::LINK_TTL_HOURS;
+        $linkExpiresAt = now()->addHours($linkTtlHours);
+        $hasExpiresAt = \Illuminate\Support\Facades\Schema::hasColumn('subscription_orders', 'expires_at');
+
+        // Reuse a still-valid link for the same plan/price (avoid piling up links)
+        // as long as it has at least 30 minutes of life left.
         $existingQuery = SubscriptionOrder::where('parent_id', $user->id)
             ->where(function ($q) use ($gateway) {
                 $q->where('gateway', $gateway->gateway_key);
                 if ($gateway->gateway_key === 'cashfree') $q->orWhereNull('gateway');
             })
-            ->whereIn('status', ['CREATED', 'ACTIVE'])
-            ->where('created_at', '>', now()->subMinutes(30));
+            ->whereIn('status', SubscriptionOrder::OPEN_STATUSES)
+            ->where('amount', $amount);
 
         if ($isTierFlow) $existingQuery->where('subscription_tier_price_id', $tierPriceId);
         else $existingQuery->where('plan_id', $planId);
 
         $existing = $existingQuery->latest()->first();
-        if ($existing && $existing->link_url && $existing->link_id) {
+        if ($existing && $existing->link_url && $existing->link_id && $existing->secondsUntilExpiry() > 30 * 60) {
             return $this->success([
                 'order_id' => $existing->order_id,
                 'link_id' => $existing->link_id,
@@ -298,7 +337,8 @@ class SubscriptionController extends BaseController
                 'amount' => (float) $existing->amount,
                 'gateway' => $existing->gateway ?: $gateway->gateway_key,
                 'reused' => true,
-                'expires_in_seconds' => max(60, 45 * 60 - now()->diffInSeconds($existing->created_at)),
+                'expires_in_seconds' => $existing->secondsUntilExpiry(),
+                'expires_at' => $existing->linkExpiresAt()?->toIso8601String(),
             ], 'Existing payment link reused');
         }
 
@@ -307,8 +347,8 @@ class SubscriptionController extends BaseController
                 $q->where('gateway', $gateway->gateway_key);
                 if ($gateway->gateway_key === 'cashfree') $q->orWhereNull('gateway');
             })
-            ->whereIn('status', ['CREATED', 'ACTIVE'])
-            ->update(['status' => 'EXPIRED']);
+            ->whereIn('status', SubscriptionOrder::OPEN_STATUSES)
+            ->update(['status' => 'EXPIRED', 'gateway_status' => 'EXPIRED']);
 
         $itemIdForOrder = $isTierFlow ? ('T' . $tierId . 'P' . $tierPriceId) : ('P' . $planId);
         $orderId = 'GXB_' . $user->id . '_' . $itemIdForOrder . '_' . now('Asia/Kolkata')->format('YmdHis') . '_' . strtoupper(Str::random(6));
@@ -321,7 +361,7 @@ class SubscriptionController extends BaseController
         $razorpayCustomerPhone = $this->razorpayPhone($customerPhone);
         $customerEmail = filter_var($user->email, FILTER_VALIDATE_EMAIL) ? $user->email : 'support@gymxbook.com';
 
-        $createOrder = function (array $extra) use ($orderId, $user, $planId, $tierId, $tierPriceId, $type, $billingCycle, $durationMonths, $amount, $discountAmount, $originalAmount) {
+        $createOrder = function (array $extra) use ($orderId, $user, $planId, $tierId, $tierPriceId, $type, $billingCycle, $durationMonths, $amount, $discountAmount, $originalAmount, $linkExpiresAt, $hasExpiresAt) {
             $base = [
                 'order_id' => $orderId,
                 'parent_id' => $user->id,
@@ -333,6 +373,9 @@ class SubscriptionController extends BaseController
                 'duration_months' => $durationMonths,
                 'amount' => $amount,
             ];
+            if ($hasExpiresAt) {
+                $base['expires_at'] = $linkExpiresAt;
+            }
             // Store discount if column exists (migration may add later)
             if ($discountAmount > 0 && \Illuminate\Support\Facades\Schema::hasColumn('subscription_orders', 'discount_amount')) {
                 $base['discount_amount'] = $discountAmount;
@@ -343,7 +386,7 @@ class SubscriptionController extends BaseController
             return SubscriptionOrder::create(array_merge($base, $extra));
         };
 
-        $returnPayload = function (SubscriptionOrder $created, string $gatewayKey, string $gatewayName, bool $sandbox = false) use ($amount, $discountAmount, $originalAmount) {
+        $returnPayload = function (SubscriptionOrder $created, string $gatewayKey, string $gatewayName, bool $sandbox = false) use ($amount, $discountAmount, $originalAmount, $linkTtlHours, $linkExpiresAt) {
             return $this->success([
                 'order_id' => $created->order_id,
                 'link_id' => $created->link_id,
@@ -353,7 +396,8 @@ class SubscriptionController extends BaseController
                 'discount_amount' => $discountAmount,
                 'gateway' => $gatewayKey,
                 'gateway_name' => $gatewayName,
-                'expires_in_seconds' => 45 * 60,
+                'expires_in_seconds' => $linkTtlHours * 3600,
+                'expires_at' => $linkExpiresAt->toIso8601String(),
                 'sandbox' => $sandbox,
             ], 'Payment link created');
         };
@@ -367,7 +411,7 @@ class SubscriptionController extends BaseController
                 'link_amount' => $amount,
                 'link_currency' => 'INR',
                 'link_purpose' => 'GymXBook Subscription - ' . $title,
-                'link_expiry_time' => now('UTC')->addMinutes(45)->format('Y-m-d\TH:i:s\Z'),
+                'link_expiry_time' => $linkExpiresAt->copy()->setTimezone('UTC')->format('Y-m-d\TH:i:s\Z'),
                 'customer_details' => ['customer_name' => $user->name ?: 'Gym Owner', 'customer_email' => $customerEmail, 'customer_phone' => $customerPhone],
                 'link_notify' => ['send_email' => false, 'send_sms' => false],
                 'link_meta' => ['return_url' => url('/subscription/return?order_id=' . urlencode($orderId)), 'notify_url' => url('/api/v1/subscription/webhook')],
@@ -389,6 +433,7 @@ class SubscriptionController extends BaseController
                 'customer' => ['name' => $user->name ?: 'Gym Owner', 'email' => $customerEmail, 'contact' => $razorpayCustomerPhone],
                 'notify' => ['sms' => false, 'email' => false],
                 'reminder_enable' => false,
+                'expire_by' => $linkExpiresAt->timestamp,
                 'callback_url' => url('/api/v1/subscription/webhook/razorpay?order_id=' . urlencode($orderId)),
                 'callback_method' => 'get',
                 'notes' => ['order_id' => $orderId, 'plan_id' => (string) $planId, 'subscription_tier_id' => (string) ($tierId ?? ''), 'subscription_tier_price_id' => (string) ($tierPriceId ?? ''), 'user_id' => (string) $user->id, 'order_type' => $type, 'gateway' => 'razorpay', 'app' => 'gymxbook_flutter'],
@@ -410,7 +455,7 @@ class SubscriptionController extends BaseController
                 return $returnPayload($created, 'phonepe', $gateway->name, $gateway->mode !== 'production');
             }
         } elseif ($gateway->gateway_key === 'instamojo') {
-            $result = $instamojo->createPaymentRequest(['purpose' => 'GymXBook Subscription - ' . $title, 'amount' => number_format($amount, 2, '.', ''), 'buyer_name' => $user->name ?: 'Gym Owner', 'email' => $customerEmail, 'phone' => $customerPhone, 'redirect_url' => url('/api/v1/subscription/webhook/instamojo?order_id=' . urlencode($orderId)), 'webhook' => url('/api/v1/subscription/webhook/instamojo?order_id=' . urlencode($orderId)), 'allow_repeated_payments' => 'False', 'send_email' => 'False', 'send_sms' => 'False']);
+            $result = $instamojo->createPaymentRequest(['purpose' => 'GymXBook Subscription - ' . $title, 'amount' => number_format($amount, 2, '.', ''), 'buyer_name' => $user->name ?: 'Gym Owner', 'email' => $customerEmail, 'phone' => $customerPhone, 'redirect_url' => url('/api/v1/subscription/webhook/instamojo?order_id=' . urlencode($orderId)), 'webhook' => url('/api/v1/subscription/webhook/instamojo?order_id=' . urlencode($orderId)), 'allow_repeated_payments' => 'False', 'send_email' => 'False', 'send_sms' => 'False', 'expires_at' => $linkExpiresAt->copy()->setTimezone('UTC')->format('Y-m-d\TH:i:s\Z')]);
             $data = $result['data'] ?? [];
             $paymentRequest = $data['payment_request'] ?? [];
             $paymentRequestId = $paymentRequest['id'] ?? null;
@@ -463,6 +508,18 @@ class SubscriptionController extends BaseController
         }
 
         $orderGatewayKey = $order->gateway ?: 'cashfree';
+
+        // 24h validity: if the link is past its expiry, still ask the gateway once
+        // (payment might have happened at the last second), otherwise close it.
+        if ($order->isLinkExpired()) {
+            $late = $this->lateGatewayCheck($order, $orderGatewayKey);
+            if ($late) return $late;
+            $order->markExpired();
+            return $this->success([
+                'status' => 'EXPIRED',
+                'message' => 'Payment link expired. Please create a new payment request.',
+            ]);
+        }
         if (!in_array($orderGatewayKey, ['cashfree', 'razorpay', 'payu', 'phonepe', 'instamojo'])) {
             return $this->error('Verification for this gateway is not integrated yet. Please contact support.', 400);
         }
@@ -609,6 +666,41 @@ class SubscriptionController extends BaseController
         ]);
     }
 
+    /**
+     * For a link that has passed its 24h window: ask the gateway one last time.
+     * Returns the PAID response if the payment actually went through, else null.
+     */
+    private function lateGatewayCheck(SubscriptionOrder $order, string $gatewayKey): ?JsonResponse
+    {
+        try {
+            $resp = match ($gatewayKey) {
+                'razorpay'  => $order->link_id ? $this->verifyRazorpayOrder($order) : null,
+                'instamojo' => $this->verifyInstamojoOrder($order),
+                'phonepe'   => $this->verifyPhonePeOrder($order),
+                'cashfree'  => $order->link_id ? $this->verifyCashfreeLate($order) : null,
+                default     => null,   // payu: callback-driven, nothing to poll
+            };
+            if ($resp && (($resp->getData(true)['data']['status'] ?? '') === 'PAID')) {
+                return $resp;
+            }
+        } catch (\Throwable $e) {
+            Log::info('Late gateway check failed: ' . $e->getMessage());
+        }
+        return null;
+    }
+
+    private function verifyCashfreeLate(SubscriptionOrder $order): ?JsonResponse
+    {
+        $cashfree = new CashfreeService(PaymentGatewayManager::find('cashfree'));
+        if (!$cashfree->isConfigured()) return null;
+        $res = $cashfree->getPaymentLink($order->link_id);
+        $data = $res['data'] ?? [];
+        if (in_array(strtoupper((string) ($data['link_status'] ?? '')), ['PAID', 'SUCCESS'])) {
+            return $this->activateSubscription($order, $data);
+        }
+        return null;
+    }
+
     private function verifyPayUOrder(SubscriptionOrder $order): JsonResponse
     {
         if ($order->status === 'PAID') {
@@ -715,7 +807,7 @@ class SubscriptionController extends BaseController
                 } else {
                     // Infer from amount difference if trial was active at order creation
                     if ($trialOfferForValidation && ($trialOfferForValidation['is_active'] ?? false)) {
-                        $discountFromOrder = $trialOfferForValidation['discounts'][$code] ?? 0;
+                        $discountFromOrder = $this->trialDiscountAmount($trialOfferForValidation, $code, $months, $amountExpected);
                     } else {
                         // Check if order amount is less than expected by 50 or 100 (trial)
                         $diff = round($amountExpected - (float)$order->amount, 2);
@@ -846,10 +938,28 @@ class SubscriptionController extends BaseController
 
             $this->logActivity('subscription', 'activated', 'subscription_orders', $order->id, 'Activated subscription: ' . $title, null, ['new_expiry' => $newExpiry, 'tier_id' => $tier?->id, 'discount_used' => $wasTrialDiscountUsed]);
 
+            // Refer & Earn (non-blocking):
+            //  1) this buyer was referred and this is their first paid order → reward the referrer
+            //  2) this buyer had banked referral days (earned while not on a paid plan) → apply now
+            $referralDaysApplied = 0;
+            try {
+                $referralSvc = app(\App\Services\ReferralService::class);
+                $referralSvc->onOrderPaid($order, $user, $tier, $months);
+                $referralDaysApplied = $referralSvc->applyPendingCredit($user);
+                if ($referralDaysApplied > 0) {
+                    $user->refresh();
+                    $latest = $user->subscription_ends_at ?: $user->subscription_expire_date;
+                    if ($latest) $newExpiry = \Carbon\Carbon::parse($latest)->toDateString();
+                }
+            } catch (\Throwable $e) {
+                \Log::warning('Referral hook failed (non-blocking): ' . $e->getMessage());
+            }
+
             return $this->success([
                 'status' => 'PAID',
                 'plan_title' => $title,
                 'new_expiry' => $newExpiry,
+                'referral_days_applied' => $referralDaysApplied,
                 'message' => 'Subscription activated successfully',
             ]);
         });
@@ -989,8 +1099,8 @@ class SubscriptionController extends BaseController
             ]);
         }
 
-        if ($order->created_at && $order->created_at->lt(now()->subMinutes(45))) {
-            $order->update(['status' => 'EXPIRED', 'gateway_status' => 'EXPIRED']);
+        if ($order->isLinkExpired()) {
+            $order->markExpired();
             return view('payments.gateway-result', [
                 'title' => 'Payment expired',
                 'message' => 'This PayU payment link has expired. Please create a new top-up request from the app.',
@@ -1292,6 +1402,50 @@ class SubscriptionController extends BaseController
         }
     }
 
+    /**
+     * Task 59: discount for a given tier/duration during trial.
+     * 12-month prices get the percent "first-year" offer (Setting trial_offer_percent, default 30);
+     * shorter durations keep the historical flat ₹ discount. Gold excluded. 0 when no offer is active.
+     */
+    private function trialDiscountAmount(?array $trialOffer, string $code, int $months, float $price): float
+    {
+        if (!$trialOffer || !($trialOffer['is_active'] ?? false)) return 0;
+        $code = strtolower($code);
+        if ($code === 'gold') return 0;
+        if ($months >= 12) {
+            $pct = (int) ($trialOffer['percent'] ?? Setting::getValue('trial_offer_percent', 1, 30));
+            if ($pct > 0) return (float) round($price * $pct / 100, 0);
+        }
+        return (float) ($trialOffer['discounts'][$code] ?? 0);
+    }
+
+    private function isTrialStatus(User $user): bool
+    {
+        return strtolower((string) ($user->subscription_status ?? '')) === 'trial';
+    }
+
+    /** True count of gyms on a paid, unexpired plan — cached 10 min, never inflated. */
+    private function liveGymCount(): int
+    {
+        try {
+            return \Illuminate\Support\Facades\Cache::remember('live_gym_count', 600, function () {
+                $q = User::query()->where('type', 'admin')->where('id', '!=', 1);
+                if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'subscription_status')) {
+                    $q->where('subscription_status', 'active');
+                }
+                if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'subscription_expire_date')) {
+                    $q->where(function ($w) {
+                        $w->whereNull('subscription_expire_date')
+                          ->orWhere('subscription_expire_date', '>=', now('Asia/Kolkata')->toDateString());
+                    });
+                }
+                return (int) $q->count();
+            });
+        } catch (\Throwable $e) {
+            return 0;
+        }
+    }
+
     private function getTrialOffer(User $user): ?array
     {
         try {
@@ -1409,6 +1563,8 @@ class SubscriptionController extends BaseController
                 'reason' => 'active',
                 'visible_from_day' => 3,
                 'visible_until_day' => 7,
+                // Task 59: first-year percent offer (applies to 12-month prices)
+                'percent' => (int) Setting::getValue('trial_offer_percent', 1, 30),
             ];
         } catch (\Throwable $e) {
             Log::warning('getTrialOffer failed: ' . $e->getMessage());
@@ -1429,8 +1585,8 @@ class SubscriptionController extends BaseController
         $value = strtolower(trim((string) $interval));
         if ($value === '') return 1;
         if (is_numeric($value)) return max(1, (int) $value);
+        if (str_contains($value, 'half') || str_contains($value, '6')) return 6; // before 'year' ("half-yearly")
         if (str_contains($value, 'year') || str_contains($value, 'annual') || str_contains($value, '12')) return 12;
-        if (str_contains($value, 'half') || str_contains($value, '6')) return 6;
         if (str_contains($value, 'quarter') || str_contains($value, '3')) return 3;
         if (str_contains($value, 'week')) return 1;
         return 1;

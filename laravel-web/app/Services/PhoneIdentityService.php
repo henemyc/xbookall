@@ -28,17 +28,42 @@ class PhoneIdentityService
         return $digits;
     }
 
-    /** Query every user type and every tenant, including legacy formatted values. */
+    /**
+     * Query every user type and every tenant, including legacy formatted values.
+     * Members who LEFT their gym (type 'left_member') no longer own the number,
+     * so they are excluded: the phone can be reused for a new member.
+     */
     public function matchingUsers(string $normalizedPhone, ?int $ignoreUserId = null): Builder
     {
-        $query = User::query()->whereRaw(
-            "RIGHT(REPLACE(REPLACE(REPLACE(phone_number, '+', ''), ' ', ''), '-', ''), 10) = ?",
-            [$normalizedPhone]
-        );
+        $query = User::query()
+            ->where('type', '!=', User::TYPE_LEFT_MEMBER)
+            ->whereRaw(
+                "RIGHT(REPLACE(REPLACE(REPLACE(phone_number, '+', ''), ' ', ''), '-', ''), 10) = ?",
+                [$normalizedPhone]
+            );
         if ($ignoreUserId !== null) {
             $query->where('id', '!=', $ignoreUserId);
         }
         return $query;
+    }
+
+    /**
+     * A LEFT member of one of the given gyms that previously used this number
+     * (for the "Rejoin instead of creating a new member?" prompt). Null if none.
+     */
+    public function leftMemberFor(string $normalizedPhone, array $parentIds): ?User
+    {
+        if (empty($parentIds)) return null;
+        return User::query()
+            ->where('type', User::TYPE_LEFT_MEMBER)
+            ->whereIn('parent_id', $parentIds)
+            ->whereRaw(
+                "RIGHT(REPLACE(REPLACE(REPLACE(phone_number, '+', ''), ' ', ''), '-', ''), 10) = ?",
+                [$normalizedPhone]
+            )
+            ->with('traineeDetails')
+            ->orderByDesc('id')
+            ->first();
     }
 
     public function isAvailable(string $normalizedPhone, ?int $ignoreUserId = null): bool

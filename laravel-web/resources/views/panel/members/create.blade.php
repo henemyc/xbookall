@@ -88,7 +88,7 @@
                                 <option value="">Select Plan</option>
                                 @foreach($plans as $plan)
                                     <option value="{{ $plan->id }}" {{ old('membership_plan') == $plan->id ? 'selected' : '' }}>
-                                        {{ $plan->title }} - ₹{{ number_format($plan->amount) }} / {{ $plan->package }}
+                                        {{ $plan->title }} - ₹{{ number_format($plan->amount) }} / {{ $plan->package }}{{ $plan->bonusDaysToday() ? ' · 🎁 ' . $plan->offerText() : '' }}
                                     </option>
                                 @endforeach
                             </select>

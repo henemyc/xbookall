@@ -9,17 +9,18 @@ import 'package:image_cropper/image_cropper.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:gymxbook/core/widgets/ui.dart';
 import 'package:gymxbook/core/theme/theme_provider.dart';
+import 'package:gymxbook/features/reports/report_style_provider.dart';
 import 'package:gymxbook/features/auth/providers/auth_provider.dart';
 import 'gym_profile_screen.dart';
+import 'package:gymxbook/features/members/screens/member_tools_screen.dart';
 import 'change_password_screen.dart';
 import 'package:gymxbook/features/subscription/screens/subscription_screen.dart';
-import 'package:gymxbook/features/qr/screens/admin_qr_screen.dart';
-import 'package:gymxbook/features/notices/screens/notices_list_screen.dart';
-import 'package:gymxbook/features/notifications/screens/notifications_screen.dart';
 import 'package:gymxbook/features/notifications/screens/notification_preferences_screen.dart';
+import 'package:gymxbook/core/utils/app_info.dart';
 
 class SettingsScreen extends ConsumerWidget {
-  static const String currentAppVersion = '1.2.5';
+  // Read at runtime from the build (pubspec.yaml `version:`), not hard-coded.
+  static String get currentAppVersion => AppInfo.version;
 
   const SettingsScreen({super.key});
 
@@ -60,6 +61,8 @@ class SettingsScreen extends ConsumerWidget {
               _themeOption(context, ref, 'System', Icons.brightness_auto_rounded, ThemeMode.system, mode),
             ]),
           )),
+          const SizedBox(height: 10),
+          FadeInUp(delayMs: 50, child: _reportStyleCard(context, ref)),
           if (isAdmin) ...[
             const SizedBox(height: 10),
             FadeInUp(delayMs: 55, child: SurfaceCard(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4), child: _dashboardFinanceToggle(context, ref))),
@@ -73,17 +76,16 @@ class SettingsScreen extends ConsumerWidget {
           if (isAdmin) ...[
             const SizedBox(height: 16),
             _group(context, 'Business Settings', [
-              _item(context, Icons.workspace_premium_rounded, AppTheme.brand, 'Subscription', 'Top-up durations & expiry', () => Navigator.push(context, MaterialPageRoute(builder: (_) => SubscriptionScreen()))),
+              _item(context, Icons.workspace_premium_rounded, AppTheme.brand, 'Subscription', Platform.isIOS ? 'Current plan & expiry' : 'Top-up durations & expiry', () => Navigator.push(context, MaterialPageRoute(builder: (_) => SubscriptionScreen()))),
               _item(context, Icons.qr_code_scanner_rounded, const Color(0xFF6366F1), 'Web Login', 'Scan QR to login on PC/web', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const WebLoginScanScreen()))),
               _item(context, Icons.fitness_center_rounded, AppTheme.success, 'Gym Profile', 'Business name and contact', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const GymProfileScreen()))),
-              _item(context, Icons.qr_code_2_rounded, const Color(0xFF6366F1), 'Attendance QR', 'View and print gym QR', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AdminQRScreen(standalone: true)))),
-              _item(context, Icons.campaign_rounded, const Color(0xFF8B5CF6), 'Notices', 'Manage gym notices', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const NoticesListScreen(standalone: true)))),
-              _item(context, Icons.notifications_rounded, AppTheme.warning, 'Notifications', 'View all alerts', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const NotificationsScreen(standalone: true)))),
+              _item(context, Icons.person_remove_alt_1_rounded, const Color(0xFF6B7280), 'Member Tools', 'Bulk mark long-expired members as Left', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const MemberToolsScreen()))),
             ]),
           ],
           const SizedBox(height: 16),
           _group(context, 'App', [
-            _item(context, Icons.info_outline_rounded, context.tokens.textSecondary, 'Version', currentAppVersion, null, trailing: Text('v$currentAppVersion', style: context.typo.bodySmall?.copyWith(color: context.tokens.textTertiary))),
+            _item(context, Icons.info_outline_rounded, context.tokens.textSecondary, 'App Version', 'v$currentAppVersion', null),
+            _item(context, Icons.person_remove_outlined, AppTheme.danger, 'Delete Account', 'Permanently close your account', () => _confirmDeleteAccount(context, ref)),
           ]),
           const SizedBox(height: 24),
           SizedBox(width: double.infinity, child: OutlinedButton.icon(
@@ -205,6 +207,48 @@ class SettingsScreen extends ConsumerWidget {
     )));
   }
 
+  /// Reports tab layout: Classic (old page) / Compact / Tiles / Focus.
+  Widget _reportStyleCard(BuildContext context, WidgetRef ref) {
+    final current = ref.watch(reportStyleProvider);
+    final t = context.tokens;
+    return SurfaceCard(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          IconBadge(Icons.bar_chart_rounded, color: AppTheme.info, size: 34, iconSize: 17),
+          const SizedBox(width: 10),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Reports layout', style: context.typo.titleSmall),
+            Text(current.hint, style: context.typo.bodySmall?.copyWith(color: t.textTertiary, fontSize: 11)),
+          ])),
+        ]),
+        const SizedBox(height: 10),
+        Row(children: [
+          for (final s in ReportStyle.values) ...[
+            Expanded(child: Pressable(radius: 14, onTap: () {
+              ref.read(reportStyleProvider.notifier).set(s);
+              Toast.success(context, 'Reports → ${s.label}');
+            }, child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              decoration: BoxDecoration(
+                gradient: s == current ? AppTheme.fireGradient : null,
+                color: s == current ? null : t.surfaceAlt,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(children: [
+                Icon(s.icon, size: 20, color: s == current ? Colors.white : t.textSecondary),
+                const SizedBox(height: 4),
+                Text(s.label, style: context.typo.labelMedium?.copyWith(fontSize: 11, fontWeight: FontWeight.w700, color: s == current ? Colors.white : t.textSecondary)),
+              ]),
+            ))),
+            if (s != ReportStyle.values.last) const SizedBox(width: 6),
+          ],
+        ]),
+      ]),
+    );
+  }
+
   Widget _group(BuildContext context, String title, List<Widget> children) {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       SectionHeader(title),
@@ -217,10 +261,14 @@ class SettingsScreen extends ConsumerWidget {
     return const _DashboardFinanceToggle();
   }
 
+  /// Settings rows use a single neutral icon tone (dark grey on light, light grey on dark)
+  /// instead of per-item accent colours. `color` is kept in the signature for call-site compatibility.
+  static Color settingsIconColor(BuildContext context) => context.tokens.isDark ? const Color(0xFFB6ABA4) : const Color(0xFF3B4250);
+
   Widget _item(BuildContext context, IconData icon, Color color, String title, String subtitle, VoidCallback? onTap, {Widget? trailing}) {
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      leading: IconBadge(icon, color: color, size: 40, iconSize: 19),
+      leading: IconBadge(icon, color: settingsIconColor(context), size: 40, iconSize: 19),
       title: Text(title, style: context.typo.titleSmall),
       subtitle: Text(subtitle, style: context.typo.bodySmall?.copyWith(color: context.tokens.textTertiary, fontSize: 11.5)),
       trailing: trailing ?? (onTap != null ? Icon(Icons.chevron_right_rounded, size: 20, color: context.tokens.textTertiary) : null),
@@ -315,6 +363,93 @@ class SettingsScreen extends ConsumerWidget {
       if (data is Map) return (data['error'] ?? data['message'] ?? fallback).toString();
     } catch (_) {}
     return fallback;
+  }
+
+  /// In-app account deletion (App Store 5.1.1(v) / Play policy).
+  /// Password-confirmed; server permanently purges the gym owner account and all
+  /// gym data (App Store 5.1.1(v)). Staff logins are hard-deleted; member logins
+  /// are disabled (their record is the gym's business data).
+  void _confirmDeleteAccount(BuildContext context, WidgetRef ref) {
+    final passCtrl = TextEditingController();
+    var busy = false;
+    var obscure = true;
+    showAppSheet(context, child: StatefulBuilder(builder: (ctx, setSheet) {
+      final bottom = MediaQuery.of(ctx).viewInsets.bottom;
+      return SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(20, 8, 20, 20 + bottom),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [const IconBadge(Icons.person_remove_outlined, color: AppTheme.danger), const SizedBox(width: 12), Text('Delete Account', style: ctx.typo.titleLarge)]),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(color: AppTheme.danger.withOpacity(0.08), borderRadius: BorderRadius.circular(14), border: Border.all(color: AppTheme.danger.withOpacity(0.25))),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('This permanently deletes your GymXBook account.', style: ctx.typo.titleSmall?.copyWith(fontWeight: FontWeight.w800, color: AppTheme.danger)),
+              const SizedBox(height: 6),
+              Text(
+                '• All gym data — members, payments, invoices, attendance, plans and settings — is erased immediately.\n'
+                '• This cannot be undone. Export anything you need before continuing.\n'
+                '• Your phone number and email can be used to sign up again.\n'
+                '• Any active subscription is not refunded.',
+                style: ctx.typo.bodySmall?.copyWith(color: ctx.tokens.textSecondary, height: 1.5),
+              ),
+            ]),
+          ),
+          const SizedBox(height: 16),
+          Text('Enter your password to confirm', style: ctx.typo.labelMedium?.copyWith(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 8),
+          TextField(
+            controller: passCtrl,
+            obscureText: obscure,
+            autofocus: true,
+            decoration: InputDecoration(
+              hintText: 'Password',
+              prefixIcon: const Icon(Icons.lock_outline_rounded),
+              suffixIcon: IconButton(icon: Icon(obscure ? Icons.visibility_off_rounded : Icons.visibility_rounded), onPressed: () => setSheet(() => obscure = !obscure)),
+            ),
+          ),
+          const SizedBox(height: 18),
+          FireButton(
+            label: busy ? 'Deleting…' : 'Delete my account',
+            icon: Icons.delete_forever_rounded,
+            loading: busy,
+            gradient: const LinearGradient(colors: [AppTheme.danger, Color(0xFFB91C1C)]),
+            onPressed: busy
+                ? null
+                : () async {
+                    final pw = passCtrl.text;
+                    if (pw.isEmpty) {
+                      Toast.error(ctx, 'Please enter your password');
+                      return;
+                    }
+                    setSheet(() => busy = true);
+                    try {
+                      await ref.read(apiClientProvider).deleteAccount(password: pw);
+                      await ref.read(authProvider.notifier).logout();
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      if (context.mounted) {
+                        Toast.success(context, 'Your account has been deleted');
+                        Navigator.of(context).popUntil((route) => route.isFirst);
+                      }
+                    } catch (e) {
+                      setSheet(() => busy = false);
+                      if (ctx.mounted) Toast.error(ctx, _deleteError(e));
+                    }
+                  },
+          ),
+          const SizedBox(height: 8),
+          SizedBox(width: double.infinity, child: TextButton(onPressed: busy ? null : () => Navigator.pop(ctx), child: const Text('Cancel'))),
+        ]),
+      );
+    }));
+  }
+
+  String _deleteError(Object e) {
+    try {
+      final data = (e as dynamic).response?.data;
+      if (data is Map) return (data['error'] ?? data['message'] ?? 'Could not delete account').toString();
+    } catch (_) {}
+    return e.toString().contains('connection') ? 'No internet connection' : 'Could not delete account. Please try again.';
   }
 
   void _showProfileSheet(BuildContext context, WidgetRef ref) {
@@ -427,7 +562,7 @@ class _DashboardFinanceToggleState extends ConsumerState<_DashboardFinanceToggle
   Widget build(BuildContext context) {
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      leading: IconBadge(Icons.payments_rounded, color: AppTheme.success, size: 40, iconSize: 19),
+      leading: IconBadge(Icons.payments_rounded, color: SettingsScreen.settingsIconColor(context), size: 40, iconSize: 19),
       title: Text('Revenue & Expense Card', style: context.typo.titleSmall),
       subtitle: Text(
         loading ? 'Loading dashboard setting...' : 'Show this month revenue/expense on dashboard',

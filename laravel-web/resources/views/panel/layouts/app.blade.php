@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>@yield('title', 'Dashboard') - GymXBook</title>
+    @include('partials.favicon')
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -439,6 +440,20 @@
                 @if($canPanel('members.view'))
                 <li class="nav-item"><a class="nav-link {{ request()->routeIs('panel.members.*') ? 'active' : '' }}" href="{{ route('panel.members.index') }}"><i class="bi bi-people"></i> Members</a></li>
                 @endif
+                @if($canPanel('enquiries.view'))
+                @php
+                    $enqDue = 0;
+                    try {
+                        if (\Illuminate\Support\Facades\Schema::hasTable('enquiries')) {
+                            $enqDue = \App\Models\Enquiry::forGym($gymOwnerId)->open()->whereNotNull('next_follow_up_at')
+                                ->where('next_follow_up_at', '<=', now('Asia/Kolkata')->endOfDay())->count();
+                        }
+                    } catch (\Throwable $e) { $enqDue = 0; }
+                @endphp
+                <li class="nav-item"><a class="nav-link {{ request()->routeIs('panel.enquiries.*') ? 'active' : '' }}" href="{{ route('panel.enquiries.index') }}"><i class="bi bi-person-plus"></i> Enquiries
+                    @if($enqDue > 0)<span class="badge rounded-pill bg-danger ms-auto" title="Follow-ups due today or overdue">{{ $enqDue > 99 ? '99+' : $enqDue }}</span>@endif
+                </a></li>
+                @endif
                 @if($canPanel('trainers.view') && $planEnabled('trainers_enabled'))
                 <li class="nav-item"><a class="nav-link {{ request()->routeIs('panel.trainers.*') ? 'active' : '' }}" href="{{ route('panel.trainers.index') }}"><i class="bi bi-person-badge"></i> Trainers</a></li>
                 @endif
@@ -495,6 +510,9 @@
                 <div class="nav-section">Account</div>
                 @if($canPanel('subscription.view'))
                 <li class="nav-item"><a class="nav-link {{ request()->routeIs('panel.subscription.*') ? 'active' : '' }}" href="{{ route('panel.subscription.index') }}"><i class="bi bi-gem"></i> Subscription</a></li>
+                @endif
+                @if(in_array(auth()->user()->type ?? '', ['admin', 'owner']))
+                <li class="nav-item"><a class="nav-link {{ request()->routeIs('panel.referral.*') ? 'active' : '' }}" href="{{ url('/panel/refer-earn') }}"><i class="bi bi-gift"></i> Refer &amp; Earn <span style="margin-left:auto;background:linear-gradient(135deg,#ff8a3d,#f43f1c);color:#fff;font-size:9.5px;font-weight:800;letter-spacing:.4px;padding:2px 7px;border-radius:20px;">NEW</span></a></li>
                 @endif
                 @if($canPanel('settings.view'))
                 <li class="nav-item"><a class="nav-link {{ request()->routeIs('panel.settings.*') ? 'active' : '' }}" href="{{ route('panel.settings.index') }}"><i class="bi bi-gear"></i> Settings</a></li>

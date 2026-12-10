@@ -48,37 +48,43 @@ class ReportController extends BaseController
                 ];
             });
 
-        // Expiring in next 7 days
-        $expiring7Days = TraineeDetail::where($scope)
+        // Shared row shape for the renewal buckets (expiring 1–7 / 8–14 / expired).
+        $renewalRow = function ($detail) {
+            return [
+                'id' => $detail->user_id,
+                'name' => $detail->user ? $detail->user->name : '',
+                'phone_number' => $detail->user ? $detail->user->phone_number : '',
+                'membership_expiry_date' => $detail->membership_expiry_date,
+                'plan_name' => $detail->membership ? $detail->membership->title : '',
+                'plan_amount' => $detail->membership ? $detail->membership->amount : 0,
+                'status' => (int) $detail->status,
+            ];
+        };
+        $renewalBase = fn() => TraineeDetail::where($scope)
+            ->where('status', '!=', TraineeDetail::STATUS_LEFT)
+            ->whereNotNull('membership_expiry_date')
+            ->with(['user', 'membership']);
+
+        // Expiring in next 7 days (today .. +7)
+        $expiring7Days = $renewalBase()
             ->whereBetween('membership_expiry_date', [now()->toDateString(), now()->addDays(7)->toDateString()])
-            ->with(['user', 'membership'])
             ->orderBy('membership_expiry_date', 'asc')
             ->get()
-            ->map(function ($detail) {
-                return [
-                    'id' => $detail->user_id,
-                    'name' => $detail->user ? $detail->user->name : '',
-                    'membership_expiry_date' => $detail->membership_expiry_date,
-                    'plan_name' => $detail->membership ? $detail->membership->title : '',
-                    'plan_amount' => $detail->membership ? $detail->membership->amount : 0,
-                ];
-            });
+            ->map($renewalRow);
 
-        // Expired members
-        $expired = TraineeDetail::where($scope)
+        // Expiring in 8–14 days
+        $expiring8to14Days = $renewalBase()
+            ->whereBetween('membership_expiry_date', [now()->addDays(8)->toDateString(), now()->addDays(14)->toDateString()])
+            ->orderBy('membership_expiry_date', 'asc')
+            ->get()
+            ->map($renewalRow);
+
+        // Expired members (most recent first)
+        $expired = $renewalBase()
             ->where('membership_expiry_date', '<', now()->toDateString())
-            ->whereNotNull('membership_expiry_date')
-            ->with(['user', 'membership'])
             ->orderBy('membership_expiry_date', 'desc')
             ->get()
-            ->map(function ($detail) {
-                return [
-                    'id' => $detail->user_id,
-                    'name' => $detail->user ? $detail->user->name : '',
-                    'membership_expiry_date' => $detail->membership_expiry_date,
-                    'plan_name' => $detail->membership ? $detail->membership->title : '',
-                ];
-            });
+            ->map($renewalRow);
 
         // Monthly income
         $monthlyIncome = InvoicePayment::where($scope)
@@ -101,6 +107,7 @@ class ReportController extends BaseController
             ->count();
 
         $expiredCount = TraineeDetail::where($scope)
+            ->where('status', '!=', TraineeDetail::STATUS_LEFT)
             ->where('membership_expiry_date', '<', now()->toDateString())
             ->whereNotNull('membership_expiry_date')
             ->count();
@@ -108,6 +115,31 @@ class ReportController extends BaseController
         $frozenCount = TraineeDetail::where($scope)
             ->where('status', 3)
             ->count();
+
+        // New joins vs left, last 6 months (joins include members who later left)
+        $joinLeftChart = [];
+        for ($i = 5; $i >= 0; $i--) {
+            $date = now()->startOfMonth()->subMonths($i);
+            $m = (int) $date->format('m');
+            $y = (int) $date->format('Y');
+            $joinLeftChart[] = [
+                'label' => $date->format('M y'),
+                'month' => $m,
+                'year' => $y,
+                'joined' => User::whereIn('type', ['trainee', 'left_member'])
+                    ->where($scope)
+                    ->whereMonth('created_at', $m)
+                    ->whereYear('created_at', $y)
+                    ->count(),
+                'left' => TraineeDetail::where($scope)
+                    ->where('status', TraineeDetail::STATUS_LEFT)
+                    ->whereNotNull('left_at')
+                    ->whereMonth('left_at', $m)
+                    ->whereYear('left_at', $y)
+                    ->count(),
+            ];
+        }
+        $leftCount = TraineeDetail::where($scope)->where('status', TraineeDetail::STATUS_LEFT)->count();
 
         // Attendance chart (last 7 days)
         $attendanceChart = Attendance::where($scope)
@@ -170,12 +202,15 @@ class ReportController extends BaseController
             'new_members' => $newMembers,
             'new_members_count' => $newMembers->count(),
             'expiring_7days' => $expiring7Days,
+            'expiring_8_14days' => $expiring8to14Days,
             'expired' => $expired,
             'monthly_income' => $monthlyIncome,
             'monthly_expense' => $monthlyExpense,
             'active_count' => $activeCount,
             'expired_count' => $expiredCount,
             'frozen_count' => $frozenCount,
+            'left_count' => $leftCount,
+            'join_left_chart' => $joinLeftChart,
             'attendance_chart' => $attendanceChart,
             'plan_distribution' => $planDistribution,
         ]);

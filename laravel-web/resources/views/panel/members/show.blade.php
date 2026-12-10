@@ -7,6 +7,9 @@
     $td = $member->traineeDetails;
     $isExpired = $td && $td->membership_expiry_date && \Carbon\Carbon::parse($td->membership_expiry_date)->isPast();
     $isFrozen = $td && $td->status == 3;
+    $isLeft = $member->type === \App\Models\User::TYPE_LEFT_MEMBER;
+    $isExpiredNow = !$td || !$td->membership_expiry_date || \Carbon\Carbon::parse($td->membership_expiry_date)->endOfDay()->isPast();
+    $leftReasonLabels = ['relocated' => 'Relocated / moved city', 'other_gym' => 'Joined another gym', 'health' => 'Health reasons', 'financial' => 'Financial reasons', 'no_time' => 'No time', 'other' => 'Other'];
     $daysLeft = $td && $td->membership_expiry_date ? (int) floor(\Carbon\Carbon::now()->diffInDays(\Carbon\Carbon::parse($td->membership_expiry_date), false)) : null;
     
     $invoices = \App\Models\Invoice::where('user_id', $member->id)->where('parent_id', auth()->id())->with(['items', 'payments'])->orderBy('created_at', 'desc')->get();
@@ -110,9 +113,33 @@
     </div>
 </div>
 
+@if($isLeft)
+<!-- Left banner -->
+<div class="alert d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-3 mb-4" style="background:#f3f4f6;border:1px solid #d1d5db;color:#374151;">
+    <div>
+        <div class="fw-bold"><i class="bi bi-box-arrow-right me-1"></i> This member left the gym on {{ optional($td?->left_at)->format('d M Y') ?? '—' }}</div>
+        <div class="small text-muted">
+            {{ $leftReasonLabels[$td?->left_reason] ?? 'No reason recorded' }}{{ $td?->left_note ? ' · ' . $td->left_note : '' }}.
+            Their phone number is free for a new member. History below is kept. Hidden from member counts, lists and reminders.
+        </div>
+    </div>
+    <form method="POST" action="{{ route('panel.members.rejoin', $member->id) }}" onsubmit="return confirm('Rejoin {{ addslashes($member->name) }}? They will appear in Members again (as expired) and you can assign a new plan.');">
+        @csrf
+        <button class="btn btn-success text-nowrap"><i class="bi bi-arrow-counterclockwise me-1"></i> Rejoin member</button>
+    </form>
+</div>
+@endif
+
 <!-- Action Buttons -->
-<div class="table-card mb-4">
+<div class="table-card mb-4" @if($isLeft) style="display:none" @endif>
     <div class="row g-2">
+        @if(!$isLeft && $isExpiredNow && !$isCurrentlyFrozen)
+        <div class="col-12">
+            <button class="btn btn-outline-secondary w-100" data-bs-toggle="modal" data-bs-target="#leaveModal" title="Member stopped coming? Keep their history but remove them from counts, lists and reminders.">
+                <i class="bi bi-box-arrow-right me-1"></i> Mark as Left
+            </button>
+        </div>
+        @endif
         <div class="col-6 col-md-3">
             <button class="btn btn-outline-primary w-100" data-bs-toggle="modal" data-bs-target="#editMemberModal">
                 <i class="bi bi-pencil me-1"></i> Edit
@@ -169,6 +196,12 @@
                     {{ $td->membership_expiry_date ? \Carbon\Carbon::parse($td->membership_expiry_date)->format('d M Y') : '-' }}
                 </span>
             </div>
+            @if((int) ($td->bonus_days_applied ?? 0) > 0)
+            <div class="d-flex justify-content-between py-2 border-bottom">
+                <span class="text-muted">Offer</span>
+                <span style="color:#c2410c;font-weight:600"><i class="bi bi-gift-fill me-1"></i>{{ $td->offer_label ? $td->offer_label . ' · ' : '' }}+{{ $td->bonus_days_applied }} days free</span>
+            </div>
+            @endif
             <div class="d-flex justify-content-between py-2">
                 <span class="text-muted">Trainer</span>
                 <span>{{ $trainerName }}</span>
@@ -520,17 +553,19 @@
                     <div class="row g-3 mb-3">
                         <div class="col-md-6">
                             <label class="form-label">Plan *</label>
-                            <select name="membership_plan" id="renewPlan" class="form-select" required onchange="calculateRenew()">
+                            <select name="membership_plan" id="renewPlan" class="form-select" required onchange="calculateRenew(true)">
                                 @foreach($plans as $plan)
-                                    <option value="{{ $plan->id }}" data-amount="{{ $plan->amount }}" data-package="{{ $plan->package }}" {{ $td && $td->membership_plan == $plan->id ? 'selected' : '' }}>
-                                        {{ $plan->title }} - ₹{{ number_format($plan->amount) }}
+                                    @php $bonus = $plan->bonusDaysToday(); @endphp
+                                    <option value="{{ $plan->id }}" data-amount="{{ $plan->amount }}" data-package="{{ $plan->package }}" data-bonus="{{ $bonus }}" data-offer="{{ $bonus ? $plan->offerText() : '' }}" {{ $td && $td->membership_plan == $plan->id ? 'selected' : '' }}>
+                                        {{ $plan->title }} - ₹{{ number_format($plan->amount) }}{{ $bonus ? ' · 🎁 ' . $plan->offerText() : '' }}
                                     </option>
                                 @endforeach
                             </select>
+                            <div id="renewOfferHint" class="small mt-1" style="display:none;color:#c2410c;font-weight:600"><i class="bi bi-gift-fill me-1"></i><span></span></div>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label">Class (Optional)</label>
-                            <select name="class_id" id="renewClass" class="form-select" onchange="calculateRenew()">
+                            <select name="class_id" id="renewClass" class="form-select" onchange="calculateRenew(true)">
                                 <option value="0" data-fees="0">No Class</option>
                                 @foreach($classes as $class)
                                     <option value="{{ $class->id }}" data-fees="{{ $class->fees }}">{{ $class->title }} - ₹{{ number_format($class->fees) }}</option>
@@ -542,7 +577,9 @@
                     <div class="row g-3 mb-3">
                         <div class="col-md-6">
                             <label class="form-label">Start Date</label>
-                            <input type="date" name="membership_start_date" id="renewStart" class="form-control" readonly style="background: var(--bg);">
+                            @php $renewFloor = \App\Support\RenewalDate::earliestFor($td->membership_expiry_date ?? null); @endphp
+                            <input type="date" name="membership_start_date" id="renewStart" class="form-control" @if($renewFloor) min="{{ $renewFloor->toDateString() }}" @endif oninput="calculateRenew(true)">
+                            <small class="text-muted">Default follows the renewal rule; you may backdate{{ $renewFloor ? ' up to ' . $renewFloor->format('d M Y') : '' }}.</small>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label">Expiry Date</label>
@@ -555,7 +592,7 @@
                         <label class="form-label">Paid Amount</label>
                         <div class="input-group">
                             <span class="input-group-text">₹</span>
-                            <input type="number" name="paid_amount" id="renewPaid" class="form-control" value="0" min="0" oninput="calculateRenew()">
+                            <input type="number" name="paid_amount" id="renewPaid" class="form-control" value="0" min="0" oninput="calculateRenew(true)">
                         </div>
                         <div id="renewPaidError" class="text-danger" style="font-size: 12px; display: none; margin-top: 4px;">
                             <i class="bi bi-exclamation-circle me-1"></i>Paid amount cannot exceed total
@@ -592,6 +629,42 @@
 </div>
 
 <!-- Freeze Modal -->
+{{-- Mark as Left --}}
+<div class="modal fade" id="leaveModal" tabindex="-1">
+    <div class="modal-dialog">
+        <form method="POST" action="{{ route('panel.members.leave', $member->id) }}" class="modal-content">
+            @csrf
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-box-arrow-right me-2"></i>Mark {{ $member->name }} as Left</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-light border small mb-3">
+                    <ul class="mb-0 ps-3">
+                        <li>Removed from member counts, lists, reports and renewal reminders</li>
+                        <li>Payments, attendance and invoices are <strong>kept</strong> under Members → Left</li>
+                        <li>Phone number <strong>{{ $member->phone_number }}</strong> becomes free for a new member</li>
+                        <li>Member app login is disabled · You can <strong>Rejoin</strong> them anytime</li>
+                    </ul>
+                </div>
+                <label class="form-label fw-semibold">Reason <span class="text-muted fw-normal">(optional)</span></label>
+                <div class="d-flex flex-wrap gap-2 mb-3">
+                    @foreach($leftReasonLabels as $code => $label)
+                        <input type="radio" class="btn-check" name="reason" id="leave_reason_{{ $code }}" value="{{ $code }}" autocomplete="off">
+                        <label class="btn btn-sm btn-outline-secondary" for="leave_reason_{{ $code }}">{{ $label }}</label>
+                    @endforeach
+                </div>
+                <label class="form-label fw-semibold">Note <span class="text-muted fw-normal">(optional)</span></label>
+                <input type="text" name="note" class="form-control" maxlength="255" placeholder="e.g. Moved to Delhi for job">
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="btn btn-dark"><i class="bi bi-box-arrow-right me-1"></i> Mark as Left</button>
+            </div>
+        </form>
+    </div>
+</div>
+
 <div class="modal fade" id="freezeModal" tabindex="-1">
     <div class="modal-dialog">
         <div class="modal-content">
@@ -812,7 +885,7 @@
     }
 
     // FIX #1: Calculate renew with validation
-    function calculateRenew() {
+    function calculateRenew(keepStart = false) {
         const planSelect = document.getElementById('renewPlan');
         const classSelect = document.getElementById('renewClass');
         const planOption = planSelect.options[planSelect.selectedIndex];
@@ -822,17 +895,13 @@
         const classFees = parseFloat(classOption?.dataset.fees) || 0;
         const packageType = planOption?.dataset.package || 'monthly';
         
-        // Auto start date
-        @if($td && $td->membership_expiry_date && !$isExpired)
-            const currentExpiry = new Date('{{ \Carbon\Carbon::parse($td->membership_expiry_date)->format("Y-m-d") }}');
-            const nextDay = new Date(currentExpiry);
-            nextDay.setDate(nextDay.getDate() + 1);
-            document.getElementById('renewStart').value = nextDay.toISOString().split('T')[0];
-        @else
-            if (!document.getElementById('renewStart').value) {
-                document.getElementById('renewStart').value = new Date().toISOString().split('T')[0];
-            }
-        @endif
+        // Auto start date — computed on the server with the shared rule:
+        // expiring / expired ≤ 1 month → day after expiry; expired > 1 month → today.
+        // Owners may override it (backdate) — only reset when not typed by the user.
+        const renewStartEl = document.getElementById('renewStart');
+        if (!keepStart || !renewStartEl.value) {
+            renewStartEl.value = '{{ \App\Support\RenewalDate::startFor($td->membership_expiry_date ?? null)->toDateString() }}';
+        }
         
         // Calculate expiry
         const start = new Date(document.getElementById('renewStart').value);
@@ -844,6 +913,15 @@
             case 'half-yearly': case '6 months': expiry.setMonth(expiry.getMonth() + 6); expiry.setDate(expiry.getDate() - 1); break;
             case 'yearly': case '12 months': expiry.setFullYear(expiry.getFullYear() + 1); expiry.setDate(expiry.getDate() - 1); break;
             default: expiry.setMonth(expiry.getMonth() + 1); expiry.setDate(expiry.getDate() - 1);
+        }
+        // Plan offer bonus days (same rule as server-side PlanExpiry)
+        const bonus = parseInt(planOption?.dataset.bonus || '0', 10);
+        const hint = document.getElementById('renewOfferHint');
+        if (bonus > 0) {
+            expiry.setDate(expiry.getDate() + bonus);
+            if (hint) { hint.style.display = ''; hint.querySelector('span').textContent = `${planOption.dataset.offer || ('+' + bonus + ' days free')} — included in expiry`; }
+        } else if (hint) {
+            hint.style.display = 'none';
         }
         document.getElementById('renewExpiry').value = expiry.toISOString().split('T')[0];
         

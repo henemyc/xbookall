@@ -35,8 +35,25 @@ class NotificationDeliveryService
         }
     }
 
+    /**
+     * Replace broadcast placeholders per recipient:
+     *   {gym}  → business name (settings.company_name) or owner name
+     *   {name} → owner name
+     * Returns [title, message].
+     */
+    public static function personalize(string $title, string $message, \App\Models\User $gym): array
+    {
+        if (!str_contains($title . $message, '{')) {
+            return [$title, $message];
+        }
+        $business = (string) (\App\Models\Setting::getValue('company_name', (int) $gym->id, $gym->name) ?: $gym->name);
+        $map = ['{gym}' => $business, '{name}' => (string) $gym->name];
+        return [strtr($title, $map), strtr($message, $map)];
+    }
+
     public function notifyGymOwner(int $gymOwnerId, string $title, string $message, string $type = 'info', array $data = []): void
     {
+        $notificationId = 0;
         try {
             // User-specific Super Admin notification. parent_id must be 0 so
             // members scoped to this gym do not see Gym Owner-only messages.
@@ -47,6 +64,11 @@ class NotificationDeliveryService
                 'message' => $message,
                 'type' => $type,
             ]);
+        } catch (\Throwable $e) {
+            // e.g. emoji on a non-utf8mb4 table — never let the DB row block the push.
+            \Log::warning('Notification row insert failed', ['gym_id' => $gymOwnerId, 'error' => $e->getMessage()]);
+        }
+        try {
             app(FcmPushService::class)->sendToUser($gymOwnerId, $title, $message, array_merge($data, [
                 'notification_id' => $notificationId,
                 'type' => $type,

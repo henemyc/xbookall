@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:image_picker/image_picker.dart';
@@ -8,6 +9,8 @@ import 'package:image_cropper/image_cropper.dart';
 import 'package:gymxbook/core/widgets/ui.dart';
 import 'package:gymxbook/core/api/api_client.dart';
 import 'package:gymxbook/features/auth/providers/auth_provider.dart';
+import 'package:gymxbook/features/memberships/plan_offer_utils.dart';
+import 'package:gymxbook/features/members/screens/member_detail_screen.dart';
 
 class _MemberPaymentRow {
   final TextEditingController amountCtrl;
@@ -21,7 +24,15 @@ class _MemberPaymentRow {
 }
 
 class AddMemberScreen extends ConsumerStatefulWidget {
-  const AddMemberScreen({super.key});
+  /// Optional prefill (from `GET /enquiries/{id}/convert`). Keys follow the
+  /// POST /members payload: name, phone_number, email, gender, address,
+  /// membership_plan, trainer_assign, fitness_goal, membership_start_date.
+  final Map<String, dynamic>? prefill;
+
+  /// When set, the enquiry is marked converted after the member is created.
+  final int? enquiryId;
+
+  const AddMemberScreen({super.key, this.prefill, this.enquiryId});
   @override
   ConsumerState<AddMemberScreen> createState() => _AddMemberScreenState();
 }
@@ -59,7 +70,85 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
   @override
   void initState() {
     super.initState();
+    _applyPrefill();
     _loadMeta();
+  }
+
+  String? _fitnessGoalPrefill;
+
+  void _applyPrefill() {
+    final p = widget.prefill;
+    if (p == null) return;
+    String s(dynamic v) => v == null ? '' : v.toString();
+    nameCtrl.text = s(p['name']);
+    emailCtrl.text = s(p['email']);
+    phoneCtrl.text = s(p['phone_number']).replaceAll(RegExp(r'\D'), '');
+    if (phoneCtrl.text.length > 10) phoneCtrl.text = phoneCtrl.text.substring(phoneCtrl.text.length - 10);
+    addressCtrl.text = s(p['address']);
+    cityCtrl.text = s(p['city']);
+    final g = s(p['gender']).toLowerCase();
+    if (g == 'male' || g == 'female' || g == 'other') gender = g;
+    final plan = int.tryParse(s(p['membership_plan']));
+    if (plan != null && plan > 0) selectedPlan = plan.toString();
+    final trainer = int.tryParse(s(p['trainer_assign']));
+    if (trainer != null && trainer > 0) selectedTrainer = trainer.toString();
+    final start = DateTime.tryParse(s(p['membership_start_date']));
+    if (start != null) startDate = start;
+    _fitnessGoalPrefill = s(p['fitness_goal']).isEmpty ? null : s(p['fitness_goal']);
+  }
+
+  // ---- Phone availability / Left-member rejoin (Task 44) ----
+  bool _phoneChecking = false;
+  String? _phoneTakenMessage;
+  Map<String, dynamic>? _leftMatch;
+  String _lastCheckedPhone = '';
+
+  void _onPhoneChanged() {
+    final phone = phoneCtrl.text.trim();
+    if (phone.length != 10) {
+      if (_phoneTakenMessage != null || _leftMatch != null) setState(() { _phoneTakenMessage = null; _leftMatch = null; });
+      _lastCheckedPhone = '';
+      return;
+    }
+    if (phone == _lastCheckedPhone) return;
+    _lastCheckedPhone = phone;
+    _checkPhone(phone);
+  }
+
+  Future<void> _checkPhone(String phone) async {
+    setState(() { _phoneChecking = true; _phoneTakenMessage = null; _leftMatch = null; });
+    try {
+      final res = await ref.read(apiClientProvider).checkMemberPhone(phone);
+      if (!mounted || phoneCtrl.text.trim() != phone) return;
+      final available = res['available'] != false;
+      final left = res['left_member'];
+      setState(() {
+        _phoneTakenMessage = available ? null : (res['message'] ?? 'This number is already registered').toString();
+        _leftMatch = left is Map ? Map<String, dynamic>.from(left) : null;
+      });
+    } catch (_) {
+      // Network hiccup: don't block the form; server validates again on submit.
+    } finally {
+      if (mounted) setState(() => _phoneChecking = false);
+    }
+  }
+
+  Future<void> _rejoinLeftMember() async {
+    final m = _leftMatch;
+    if (m == null) return;
+    final id = int.tryParse(m['id'].toString());
+    if (id == null) return;
+    try {
+      final res = await ref.read(apiClientProvider).rejoinMember(id);
+      if (!mounted) return;
+      Toast.success(context, (res['message'] ?? 'Member rejoined — renew their plan to activate').toString());
+      // Go straight to the member's page so the owner can Renew immediately.
+      Navigator.pushReplacement(context, MaterialPageRoute(
+        builder: (_) => MemberDetailScreen(memberId: id, memberName: (m['name'] ?? '').toString()),
+      ));
+    } catch (e) {
+      if (mounted) Toast.error(context, 'Could not rejoin: $e');
+    }
   }
 
   @override
@@ -109,7 +198,7 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
     return plans.whereType<Map>().map((p) {
       return DropdownMenuItem<String>(
         value: p['id'].toString(),
-        child: Text('${p['title'] ?? 'Plan'} - ₹${p['amount'] ?? 0}', overflow: TextOverflow.ellipsis),
+        child: Text(PlanOfferUtils.pickerLabel(p), overflow: TextOverflow.ellipsis),
       );
     }).toList();
   }
@@ -174,6 +263,19 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
       }
     }
 
+    // Prefill City with the gym's city (Settings → Gym Profile) when the field
+    // is still empty (never overrides an enquiry-convert prefill or user input).
+    if (cityCtrl.text.trim().isEmpty) {
+      try {
+        final res = await api.getGymProfile();
+        final profile = (res['profile'] is Map) ? Map<String, dynamic>.from(res['profile']) : res;
+        final gymCity = (profile['company_city'] ?? '').toString().trim();
+        if (gymCity.isNotEmpty && mounted && cityCtrl.text.trim().isEmpty) cityCtrl.text = gymCity;
+      } catch (_) {
+        // optional nicety — ignore failures
+      }
+    }
+
     if (!mounted) return;
     setState(() {
       plans = loadedPlans;
@@ -182,6 +284,10 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
       classes = loadedClasses;
       if (!_trainersAllowed) selectedTrainer = null;
       if (!_classesAllowed) selectedClass = null;
+      // Prefilled selections that no longer exist must not break the dropdowns.
+      if (selectedTrainer != null && !trainers.any((t) => t is Map && t['id'].toString() == selectedTrainer)) selectedTrainer = null;
+      if (selectedPlan != null && !plans.any((p) => p is Map && p['id'].toString() == selectedPlan)) selectedPlan = null;
+      if (selectedPlan != null) _recalcExpiry();
       loadingMeta = false;
     });
   }
@@ -211,8 +317,9 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
     if (pkg.isEmpty) return 1;
     final n = int.tryParse(pkg);
     if (n != null && n > 0) return n;
-    if (pkg.contains('year') || pkg.contains('annual') || pkg.contains('12')) return 12;
+    // "half-yearly" contains "year" — check it first.
     if (pkg.contains('half') || pkg.contains('6')) return 6;
+    if (pkg.contains('year') || pkg.contains('annual') || pkg.contains('12')) return 12;
     if (pkg.contains('quarter') || pkg.contains('3')) return 3;
     if (pkg.contains('2 month') || pkg.contains('bimonth')) return 2;
     if (pkg.contains('week')) return 0;
@@ -238,11 +345,53 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
     if (plan == null) return;
     final months = _planMonths(plan);
     if (months <= 0) return;
-    expiryDate = _addMonthsNoOverflow(startDate!, months).subtract(const Duration(days: 1));
+    // Duration + active plan offer bonus days (server recomputes the same via PlanExpiry).
+    _appliedBonus = PlanOfferUtils.activeBonusDays(plan);
+    _appliedOfferText = PlanOfferUtils.activeOfferText(plan);
+    expiryDate = _addMonthsNoOverflow(startDate!, months).subtract(const Duration(days: 1)).add(Duration(days: _appliedBonus));
   }
 
+  int _appliedBonus = 0;
+  String? _appliedOfferText;
+
   double get _regFee => double.tryParse(regFeeCtrl.text.trim()) ?? 0;
-  double get _discount => double.tryParse(discountCtrl.text.trim()) ?? 0;
+  /// Discount can be typed as an amount (₹) or a percentage (%) of the subtotal.
+  /// The API always receives the resolved ₹ amount.
+  bool discountIsPercent = false;
+  double get _discountInput => double.tryParse(discountCtrl.text.trim()) ?? 0;
+  double get _discount {
+    if (!discountIsPercent) return _discountInput;
+    final pct = _discountInput.clamp(0, 100).toDouble();
+    return double.parse((_subtotal * pct / 100).toStringAsFixed(2));
+  }
+
+  Widget _discountUnitToggle() {
+    final t = context.tokens;
+    Widget seg(String label, bool pct) {
+      final sel = discountIsPercent == pct;
+      return GestureDetector(
+        onTap: () => setState(() { discountIsPercent = pct; }),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          width: 34, height: 30,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: sel ? AppTheme.brand : Colors.transparent,
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Text(label, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: sel ? Colors.white : t.textTertiary)),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(color: t.surfaceAlt, borderRadius: BorderRadius.circular(12), border: Border.all(color: t.border)),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [seg('₹', false), seg('%', true)]),
+      ),
+    );
+  }
   double get _paid => paymentRows.fold<double>(0, (sum, row) => sum + row.amount);
   double get _subtotal => _planAmount + _classFee + _regFee;
   double get _total => math.max(0, _subtotal - _discount);
@@ -283,6 +432,10 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
       Toast.error(context, 'Enter valid 10 digit phone');
       return;
     }
+    if (_phoneTakenMessage != null) {
+      Toast.error(context, _phoneTakenMessage!);
+      return;
+    }
     if (selectedPlan == null || selectedPlan == '0' || selectedPlan!.isEmpty) {
       Toast.error(context, 'Please select a membership plan');
       return;
@@ -319,7 +472,7 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
         'registration_fee': _regFee,
         'discount_amount': _discount,
         'payment_method': payments.isNotEmpty ? payments.first['payment_type'] : 'cash',
-        'fitness_goal': '',
+        'fitness_goal': _fitnessGoalPrefill ?? '',
       });
 
       // Upload captured Aadhaar documents (optional) after the member exists.
@@ -328,8 +481,17 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
         await _uploadDocuments(memberId);
       }
 
+      // Close the enquiry loop: link the new member to the lead.
+      if (memberId != null && widget.enquiryId != null) {
+        try {
+          await api.markEnquiryConverted(widget.enquiryId!, memberId);
+        } catch (_) {
+          // Member is created regardless; the lead can be linked again from the web panel.
+        }
+      }
+
       if (mounted) {
-        Toast.success(context, 'Member added successfully');
+        Toast.success(context, widget.enquiryId != null ? 'Member added & enquiry converted 🎉' : 'Member added successfully');
         Navigator.pop(context, true);
       }
     } catch (e) {
@@ -339,22 +501,97 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
     }
   }
 
+  /// Payment methods available for split parts. Each method may be used once,
+  /// so the number of parts is capped at this list's length.
+  static const List<(String, String)> _methods = [('cash', 'Cash'), ('upi', 'UPI'), ('card', 'Card'), ('online', 'Online')];
+
+  String? _firstUnusedMethod({_MemberPaymentRow? except}) {
+    final used = paymentRows.where((r) => r != except).map((r) => r.method).toSet();
+    for (final m in _methods) { if (!used.contains(m.$1)) return m.$1; }
+    return null;
+  }
+
+  bool get _canAddPart => paymentRows.length < _methods.length;
+
   void _addPaymentRow() {
-    setState(() => paymentRows.add(_MemberPaymentRow()));
+    final m = _firstUnusedMethod();
+    if (m == null) { Toast.error(context, 'All payment methods already used'); return; }
+    setState(() => paymentRows.add(_MemberPaymentRow(method: m)));
   }
 
   void _removePaymentRow(int index) {
-    if (paymentRows.length <= 1) return;
+    if (paymentRows.length <= 2) return; // split needs at least two parts
     final row = paymentRows.removeAt(index);
     row.dispose();
     setState(() {});
+  }
+
+  /// Payment mode: 'cash' | 'upi' | 'split'. Single modes keep exactly one
+  /// row with that method; split keeps 2+ rows, each with a DIFFERENT method.
+  String payMode = 'cash';
+
+  void _setPayMode(String mode) {
+    setState(() {
+      payMode = mode;
+      if (mode == 'split') {
+        // Deduplicate methods across existing rows, then ensure at least two parts.
+        final seen = <String>{};
+        for (final r in paymentRows) {
+          if (!seen.add(r.method)) r.method = _firstUnusedMethod(except: r) ?? r.method;
+          seen.add(r.method);
+        }
+        while (paymentRows.length < 2) {
+          final m = _firstUnusedMethod();
+          if (m == null) break;
+          paymentRows.add(_MemberPaymentRow(method: m));
+        }
+      } else {
+        // Collapse to a single row, preserving the total already typed.
+        final total = _paid;
+        while (paymentRows.length > 1) paymentRows.removeLast().dispose();
+        paymentRows.first.method = mode;
+        if (total > 0) paymentRows.first.amountCtrl.text = total.toStringAsFixed(total.truncateToDouble() == total ? 0 : 2);
+      }
+    });
+  }
+
+  Widget _payModeChip(String mode, String label, IconData icon) {
+    final sel = payMode == mode;
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => _setPayMode(mode),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            color: sel ? AppTheme.success.withOpacity(0.12) : context.tokens.surfaceAlt,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: sel ? AppTheme.success : context.tokens.border, width: sel ? 1.5 : 1),
+          ),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Icon(icon, size: 20, color: sel ? AppTheme.success : context.tokens.textTertiary),
+            const SizedBox(height: 4),
+            Text(label, style: context.typo.labelMedium?.copyWith(fontWeight: FontWeight.w700, color: sel ? AppTheme.success : context.tokens.textSecondary)),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /// Trainer / class are optional — a leading "None" item lets staff deselect.
+  List<DropdownMenuItem<String>> _optionalItems(Iterable<Map> rows, String Function(Map) label, String noneLabel) {
+    return [
+      DropdownMenuItem<String>(value: '', child: Text(noneLabel, style: TextStyle(color: context.tokens.textTertiary))),
+      ...rows.map((r) => DropdownMenuItem<String>(value: r['id'].toString(), child: Text(label(r), overflow: TextOverflow.ellipsis))),
+    ];
   }
 
   @override
   Widget build(BuildContext context) {
     final planItems = _planItems();
     return Scaffold(
-      appBar: AppBar(title: const Text('Add Member')),
+      appBar: AppBar(title: Text(widget.enquiryId != null ? 'Convert to Member' : 'Add Member')),
       bottomNavigationBar: const AppBottomNav(selected: 1),
       body: loadingMeta
           ? const Center(child: CircularProgressIndicator())
@@ -366,12 +603,55 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
                   _card('Personal Info', Icons.person_rounded, AppTheme.brand, [
                     TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Full Name*', prefixIcon: Icon(Icons.person_outline_rounded))),
                     const SizedBox(height: 12),
-                    TextField(controller: phoneCtrl, decoration: const InputDecoration(labelText: 'Phone*', prefixIcon: Icon(Icons.phone_rounded)), keyboardType: TextInputType.phone),
+                    TextField(
+                      controller: phoneCtrl,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(10)],
+                      onChanged: (_) { setState(() {}); _onPhoneChanged(); },
+                      decoration: InputDecoration(
+                        labelText: 'Phone*',
+                        prefixIcon: const Icon(Icons.phone_rounded),
+                        counterText: '',
+                        suffixIcon: _phoneChecking
+                            ? const Padding(padding: EdgeInsets.all(12), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
+                            : phoneCtrl.text.length == 10 && _phoneTakenMessage == null ? const Icon(Icons.check_circle_rounded, color: AppTheme.success, size: 20) : null,
+                        errorText: _phoneTakenMessage ??
+                            (phoneCtrl.text.isEmpty || phoneCtrl.text.length == 10 ? null : 'Enter 10 digit number (${phoneCtrl.text.length}/10)'),
+                      ),
+                    ),
+                    // Number belonged to a member who left this gym → offer Rejoin (keeps history).
+                    if (_leftMatch != null) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF6B7280).withOpacity(0.08),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: const Color(0xFF6B7280).withOpacity(0.3)),
+                        ),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Row(children: [
+                            const Icon(Icons.history_rounded, size: 18, color: Color(0xFF6B7280)),
+                            const SizedBox(width: 8),
+                            Expanded(child: Text(
+                              '${_leftMatch!['name']} used this number and left on ${_leftMatch!['left_at'] ?? '—'}.',
+                              style: context.typo.bodySmall?.copyWith(fontWeight: FontWeight.w700),
+                            )),
+                          ]),
+                          const SizedBox(height: 10),
+                          Row(children: [
+                            Expanded(child: FireButton(label: 'Rejoin with history', icon: Icons.replay_rounded, onPressed: _rejoinLeftMember)),
+                            const SizedBox(width: 8),
+                            TextButton(onPressed: () => setState(() => _leftMatch = null), child: const Text('Create new')),
+                          ]),
+                        ]),
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     TextField(controller: emailCtrl, decoration: const InputDecoration(labelText: 'Email optional', prefixIcon: Icon(Icons.email_outlined)), keyboardType: TextInputType.emailAddress),
                     const SizedBox(height: 12),
                     Row(children: [
-                      Expanded(child: InkWell(onTap: () async { final d = await showDatePicker(context: context, initialDate: dob ?? DateTime(1995, 1, 1), firstDate: DateTime(1950), lastDate: DateTime.now()); if (d != null) setState(() => dob = d); }, child: InputDecorator(decoration: const InputDecoration(labelText: 'DOB', prefixIcon: Icon(Icons.cake_outlined)), child: Text(dob != null ? '${dob!.day.toString().padLeft(2, '0')}-${dob!.month.toString().padLeft(2, '0')}-${dob!.year}' : 'Select', style: context.typo.bodyLarge)))),
+                      Expanded(child: _dateTile('DOB', dob, onTap: () async { final d = await showDatePicker(context: context, initialDate: dob ?? DateTime(1995, 1, 1), firstDate: DateTime(1950), lastDate: DateTime.now()); if (d != null) setState(() => dob = d); })),
                       const SizedBox(width: 12),
                       Expanded(child: DropdownButtonFormField<String>(value: gender, decoration: const InputDecoration(labelText: 'Gender', prefixIcon: Icon(Icons.wc_rounded)), items: const [DropdownMenuItem(value: 'male', child: Text('Male')), DropdownMenuItem(value: 'female', child: Text('Female')), DropdownMenuItem(value: 'other', child: Text('Other'))], onChanged: (v) => setState(() => gender = v ?? 'male'))),
                     ]),
@@ -384,6 +664,7 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
                   _card('Membership', Icons.card_membership_rounded, AppTheme.info, [
                     DropdownButtonFormField<String>(
                       value: _validSelectedPlan,
+                      isExpanded: true,
                       decoration: const InputDecoration(labelText: 'Membership Plan*', prefixIcon: Icon(Icons.card_membership_rounded)),
                       hint: Text(planItems.isEmpty ? 'No plans found' : 'Select Plan'),
                       items: planItems,
@@ -391,28 +672,99 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
                     ),
                     const SizedBox(height: 12),
                     if (_trainersAllowed) ...[
-                      DropdownButtonFormField<String>(value: selectedTrainer, decoration: const InputDecoration(labelText: 'Assign Trainer', prefixIcon: Icon(Icons.sports_martial_arts_rounded)), hint: const Text('Select Trainer'), items: trainers.whereType<Map>().map((t) => DropdownMenuItem<String>(value: t['id'].toString(), child: Text(t['name']?.toString() ?? 'Trainer'))).toList(), onChanged: (v) => setState(() => selectedTrainer = v)),
+                      DropdownButtonFormField<String>(
+                        value: selectedTrainer,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: 'Assign Trainer (optional)', prefixIcon: Icon(Icons.sports_martial_arts_rounded)),
+                        hint: const Text('Select Trainer'),
+                        items: _optionalItems(trainers.whereType<Map>(), (t) => t['name']?.toString() ?? 'Trainer', 'None'),
+                        onChanged: (v) => setState(() => selectedTrainer = (v == null || v.isEmpty) ? null : v),
+                      ),
                       const SizedBox(height: 12),
                     ],
                     if (_classesAllowed) ...[
-                      DropdownButtonFormField<String>(value: selectedClass, decoration: const InputDecoration(labelText: 'Choose Class', prefixIcon: Icon(Icons.self_improvement_rounded)), hint: const Text('Select Class'), items: classes.whereType<Map>().map((c) => DropdownMenuItem<String>(value: c['id'].toString(), child: Text('${c['title']} - ₹${c['fees'] ?? 0}'))).toList(), onChanged: (v) => setState(() => selectedClass = v)),
+                      DropdownButtonFormField<String>(
+                        value: selectedClass,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: 'Choose Class (optional)', prefixIcon: Icon(Icons.self_improvement_rounded)),
+                        hint: const Text('Select Class'),
+                        items: _optionalItems(classes.whereType<Map>(), (c) => '${c['title']} - ₹${c['fees'] ?? 0}', 'None'),
+                        onChanged: (v) => setState(() => selectedClass = (v == null || v.isEmpty) ? null : v),
+                      ),
                       const SizedBox(height: 12),
                     ],
                     Row(children: [
-                      Expanded(child: InkWell(onTap: () async { final d = await showDatePicker(context: context, initialDate: startDate ?? DateTime.now(), firstDate: DateTime(2020), lastDate: DateTime(2030)); if (d != null) setState(() { startDate = d; _recalcExpiry(); }); }, child: InputDecorator(decoration: const InputDecoration(labelText: 'Start Date'), child: Text(startDate != null ? '${startDate!.day}-${startDate!.month}-${startDate!.year}' : '-', style: context.typo.bodyLarge)))),
+                      Expanded(child: _dateTile('Start Date', startDate, onTap: () async { final d = await showDatePicker(context: context, initialDate: startDate ?? DateTime.now(), firstDate: DateTime(2020), lastDate: DateTime(2030)); if (d != null) setState(() { startDate = d; _recalcExpiry(); }); })),
                       const SizedBox(width: 12),
-                      Expanded(child: InkWell(onTap: () async { final d = await showDatePicker(context: context, initialDate: expiryDate ?? DateTime.now(), firstDate: DateTime(2020), lastDate: DateTime(2030)); if (d != null) setState(() => expiryDate = d); }, child: InputDecorator(decoration: const InputDecoration(labelText: 'Expiry Date'), child: Text(expiryDate != null ? '${expiryDate!.day}-${expiryDate!.month}-${expiryDate!.year}' : '-', style: context.typo.bodyLarge)))),
+                      // Expiry is derived from plan + start date — read only.
+                      Expanded(child: _dateTile('Expiry Date', expiryDate, locked: true, empty: '—')),
                     ]),
+                    if (_appliedBonus > 0 && _validSelectedPlan != null) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        decoration: BoxDecoration(color: AppTheme.brand.withOpacity(0.08), borderRadius: BorderRadius.circular(12), border: Border.all(color: AppTheme.brand.withOpacity(0.3))),
+                        child: Row(children: [
+                          const Icon(Icons.card_giftcard_rounded, size: 16, color: AppTheme.brand),
+                          const SizedBox(width: 8),
+                          Expanded(child: Text('${_appliedOfferText ?? '+$_appliedBonus days free'} — included in expiry', style: context.typo.bodySmall?.copyWith(color: AppTheme.brand, fontWeight: FontWeight.w700))),
+                        ]),
+                      ),
+                    ],
                   ]),
                   const SizedBox(height: 14),
                   _card('Payments', Icons.payments_rounded, AppTheme.success, [
-                    TextField(controller: regFeeCtrl, decoration: const InputDecoration(labelText: 'Registration Fee', prefixText: '₹ '), keyboardType: TextInputType.number, onChanged: (_) => setState(() {})),
+                    TextField(controller: regFeeCtrl, decoration: const InputDecoration(labelText: 'Registration Fee', prefixIcon: Icon(Icons.how_to_reg_rounded), prefixText: '₹ '), keyboardType: TextInputType.number, onChanged: (_) => setState(() {})),
                     const SizedBox(height: 12),
-                    TextField(controller: discountCtrl, decoration: const InputDecoration(labelText: 'Discount', prefixText: '₹ ', helperText: 'Discount cannot exceed subtotal'), keyboardType: TextInputType.number, onChanged: (_) => setState(() {})),
+                    TextField(
+                      controller: discountCtrl,
+                      decoration: InputDecoration(
+                        labelText: 'Discount',
+                        prefixIcon: const Icon(Icons.local_offer_rounded),
+                        prefixText: discountIsPercent ? null : '₹ ',
+                        suffixIcon: _discountUnitToggle(),
+                        suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
+                        helperText: discountIsPercent && _discountInput > 0
+                            ? '${_discountInput.toStringAsFixed(_discountInput.truncateToDouble() == _discountInput ? 0 : 1)}% of ₹${_subtotal.toStringAsFixed(0)} = ₹${_discount.toStringAsFixed(0)}'
+                            : 'Discount cannot exceed subtotal',
+                      ),
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (_) => setState(() {}),
+                    ),
                     const SizedBox(height: 14),
-                    ...paymentRows.asMap().entries.map((entry) => _paymentRow(entry.key, entry.value)),
+                    Text('Payment Method', style: context.typo.labelMedium?.copyWith(color: context.tokens.textSecondary, fontWeight: FontWeight.w700)),
                     const SizedBox(height: 8),
-                    OutlinedButton.icon(onPressed: _addPaymentRow, icon: const Icon(Icons.add_rounded), label: const Text('Add another payment')),
+                    Row(children: [
+                      _payModeChip('cash', 'Cash', Icons.payments_outlined),
+                      const SizedBox(width: 8),
+                      _payModeChip('upi', 'UPI', Icons.qr_code_2_rounded),
+                      const SizedBox(width: 8),
+                      _payModeChip('split', 'Split', Icons.call_split_rounded),
+                    ]),
+                    const SizedBox(height: 14),
+                    if (payMode != 'split')
+                      TextField(
+                        controller: paymentRows.first.amountCtrl,
+                        decoration: InputDecoration(
+                          labelText: 'Amount Paid (${payMode == 'upi' ? 'UPI' : 'Cash'})',
+                          prefixIcon: Icon(payMode == 'upi' ? Icons.qr_code_2_rounded : Icons.payments_outlined),
+                          prefixText: '₹ ',
+                          helperText: 'Leave empty if nothing paid now',
+                          suffixIcon: _total > 0 && _paid != _total
+                              ? TextButton(onPressed: () => setState(() => paymentRows.first.amountCtrl.text = _total.toStringAsFixed(0)), child: const Text('Full'))
+                              : null,
+                        ),
+                        keyboardType: TextInputType.number,
+                        onChanged: (_) => setState(() {}),
+                      )
+                    else ...[
+                      ...paymentRows.asMap().entries.map((entry) => _paymentRow(entry.key, entry.value)),
+                      Row(children: [
+                        OutlinedButton.icon(onPressed: _canAddPart ? _addPaymentRow : null, icon: const Icon(Icons.add_rounded, size: 18), label: Text(_canAddPart ? 'Add part' : 'Max ${_methods.length} parts')),
+                        const Spacer(),
+                        Text('Paid ₹${_paid.toStringAsFixed(0)} / ₹${_total.toStringAsFixed(0)}', style: context.typo.bodySmall?.copyWith(fontWeight: FontWeight.w700, color: _paid == _total ? AppTheme.success : context.tokens.textSecondary)),
+                      ]),
+                    ],
                     if (_paid > _total)
                       Padding(padding: const EdgeInsets.only(top: 8), child: Text('Payments exceed total by ₹${(_paid - _total).toStringAsFixed(0)}', style: context.typo.bodySmall?.copyWith(color: AppTheme.danger, fontWeight: FontWeight.w700))),
                   ]),
@@ -436,14 +788,40 @@ class _AddMemberScreenState extends ConsumerState<AddMemberScreen> {
     );
   }
 
+  /// Compact single-line date tile for half-width columns. No prefix icon
+  /// (it ate the width and pushed the date onto a second line).
+  Widget _dateTile(String label, DateTime? d, {VoidCallback? onTap, bool locked = false, String empty = 'Select'}) {
+    final text = d != null ? '${d.day.toString().padLeft(2, '0')}-${d.month.toString().padLeft(2, '0')}-${d.year}' : empty;
+    return InkWell(
+      onTap: onTap,
+      child: InputDecorator(
+        decoration: InputDecoration(
+          labelText: label,
+          isDense: true,
+          suffixIcon: Icon(locked ? Icons.lock_outline_rounded : Icons.calendar_today_outlined, size: 16),
+          suffixIconConstraints: const BoxConstraints(minWidth: 24, minHeight: 0),
+        ),
+        child: FittedBox(
+          fit: BoxFit.scaleDown, alignment: Alignment.centerLeft,
+          child: Text(text, maxLines: 1, style: context.typo.bodyLarge?.copyWith(color: d == null ? context.tokens.textTertiary : null)),
+        ),
+      ),
+    );
+  }
+
   Widget _paymentRow(int index, _MemberPaymentRow row) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Row(children: [
-        Expanded(flex: 5, child: TextField(controller: row.amountCtrl, decoration: InputDecoration(labelText: 'Payment ${index + 1}', prefixText: '₹ '), keyboardType: TextInputType.number, onChanged: (_) => setState(() {}))),
+        Expanded(flex: 5, child: TextField(controller: row.amountCtrl, decoration: InputDecoration(labelText: 'Part ${index + 1}', prefixText: '₹ '), keyboardType: TextInputType.number, onChanged: (_) => setState(() {}))),
         const SizedBox(width: 8),
-        Expanded(flex: 5, child: DropdownButtonFormField<String>(value: row.method, decoration: const InputDecoration(labelText: 'Method'), items: const [DropdownMenuItem(value: 'cash', child: Text('Cash')), DropdownMenuItem(value: 'upi', child: Text('UPI')), DropdownMenuItem(value: 'card', child: Text('Card')), DropdownMenuItem(value: 'online', child: Text('Online'))], onChanged: (v) => setState(() => row.method = v ?? 'cash'))),
-        IconButton(onPressed: paymentRows.length <= 1 ? null : () => _removePaymentRow(index), icon: const Icon(Icons.close_rounded), color: AppTheme.danger),
+        // Only methods not used by the OTHER parts are offered — no "Cash + Cash".
+        Expanded(flex: 5, child: Builder(builder: (_) {
+          final usedElsewhere = paymentRows.where((r) => r != row).map((r) => r.method).toSet();
+          final items = _methods.where((m) => !usedElsewhere.contains(m.$1)).map((m) => DropdownMenuItem(value: m.$1, child: Text(m.$2))).toList();
+          return DropdownButtonFormField<String>(value: row.method, isExpanded: true, decoration: const InputDecoration(labelText: 'Method'), items: items, onChanged: (v) => setState(() => row.method = v ?? row.method));
+        })),
+        IconButton(onPressed: paymentRows.length <= 2 ? null : () => _removePaymentRow(index), icon: const Icon(Icons.close_rounded), color: AppTheme.danger),
       ]),
     );
   }

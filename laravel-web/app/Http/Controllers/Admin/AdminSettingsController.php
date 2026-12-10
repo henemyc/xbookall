@@ -49,9 +49,17 @@ class AdminSettingsController extends BaseController
             'app_download_url' => Setting::getValue('app_download_url', 1, ''),
             'force_update' => Setting::getValue('force_update', 1, '0'),
             'update_message' => Setting::getValue('update_message', 1, 'A new version of GymXBook is available.'),
+            'ios_app_version' => Setting::getValue('ios_app_version', 1, ''),
+            'ios_app_download_url' => Setting::getValue('ios_app_download_url', 1, ''),
+            'ios_force_update' => Setting::getValue('ios_force_update', 1, '0'),
+            'ios_update_message' => Setting::getValue('ios_update_message', 1, ''),
             'support_email' => Setting::getValue('support_email', 1, 'support@gymxbook.com'),
             'support_phone' => Setting::getValue('support_phone', 1, ''),
             'website' => Setting::getValue('website', 1, 'https://gymxbook.com'),
+            // Guided trial
+            'trial_offer_percent' => Setting::getValue('trial_offer_percent', 1, '30'),
+            'trial_nudge_whatsapp' => Setting::getValue('trial_nudge_whatsapp', 1, '0'),
+            'site_favicon' => Setting::getValue('site_favicon', 1, ''),
         ];
 
         $maintenance = [
@@ -82,7 +90,13 @@ class AdminSettingsController extends BaseController
             ->orderByDesc('created_at')
             ->limit(10)
             ->get();
-        return view('admin.settings.index', compact('smtp', 'whatsapp', 'platform', 'maintenance', 'security', 'acquisitionSources', 'fcmDiagnostics', 'fcmDeviceTokens', 'fcmDeliveryLogs'));
+        // Recent WhatsApp sends (all gyms) — lets Super Admin see Meta's exact error text.
+        try {
+            $whatsappLogs = \App\Models\WhatsAppLog::orderByDesc('id')->limit(15)->get();
+        } catch (\Throwable $e) {
+            $whatsappLogs = collect();
+        }
+        return view('admin.settings.index', compact('smtp', 'whatsapp', 'platform', 'maintenance', 'security', 'acquisitionSources', 'fcmDiagnostics', 'fcmDeviceTokens', 'fcmDeliveryLogs', 'whatsappLogs'));
     }
 
     /**
@@ -112,7 +126,10 @@ class AdminSettingsController extends BaseController
             return $this->runSystemUpdateFromSettings();
         }
 
-        $fields = ['app_name', 'app_version', 'app_download_url', 'force_update', 'update_message', 'support_email', 'support_phone', 'website'];
+        $fields = ['app_name', 'app_version', 'app_download_url', 'force_update', 'update_message',
+                   'ios_app_version', 'ios_app_download_url', 'ios_force_update', 'ios_update_message',
+                   'support_email', 'support_phone', 'website',
+                   'trial_offer_percent', 'trial_nudge_whatsapp'];
 
         foreach ($fields as $field) {
             if ($request->has($field)) {
@@ -124,8 +141,11 @@ class AdminSettingsController extends BaseController
                     $value = '';
                 }
 
-                if ($field === 'force_update') {
-                    $value = $request->boolean('force_update') ? '1' : '0';
+                if ($field === 'force_update' || $field === 'ios_force_update' || $field === 'trial_nudge_whatsapp') {
+                    $value = $request->boolean($field) ? '1' : '0';
+                }
+                if ($field === 'trial_offer_percent') {
+                    $value = (string) max(0, min(90, (int) $value)); // 0 disables the offer
                 }
 
                 Setting::setValue($field, $value, 1);
@@ -133,6 +153,56 @@ class AdminSettingsController extends BaseController
         }
 
         return redirect()->route('admin.settings.index')->with('success', 'Platform settings updated');
+    }
+
+    /**
+     * Upload the site favicon (shown on super admin, gym panel, login and
+     * maintenance pages). Saved to public/uploads/branding/ so no storage
+     * symlink is required on shared hosting.
+     */
+    public function updateFavicon(Request $request)
+    {
+        if ($request->boolean('remove_favicon')) {
+            $this->deleteFaviconFile(Setting::getValue('site_favicon', 1, ''));
+            Setting::setValue('site_favicon', '', 1);
+            return redirect()->route('admin.settings.index')->with('success', 'Favicon removed. Browser default will be used.');
+        }
+
+        $request->validate([
+            'favicon' => 'required|file|mimes:png,ico,jpg,jpeg,svg,webp|max:1024',
+        ], [
+            'favicon.mimes' => 'Favicon must be a PNG, ICO, SVG, JPG or WEBP file.',
+            'favicon.max' => 'Favicon must be smaller than 1 MB.',
+        ]);
+
+        $file = $request->file('favicon');
+        $ext = strtolower($file->getClientOriginalExtension() ?: 'png');
+        $dir = public_path('uploads/branding');
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+        if (!is_writable($dir)) {
+            return redirect()->route('admin.settings.index')->with('error', 'Folder public/uploads/branding is not writable. Create it via file manager with permission 755.');
+        }
+
+        $old = Setting::getValue('site_favicon', 1, '');
+        $name = 'favicon-' . time() . '.' . $ext;   // timestamp busts browser cache
+        $file->move($dir, $name);
+        $this->deleteFaviconFile($old);
+
+        Setting::setValue('site_favicon', 'uploads/branding/' . $name, 1);
+
+        return redirect()->route('admin.settings.index')->with('success', 'Favicon updated. Hard-refresh (Ctrl+Shift+R) if your browser still shows the old icon.');
+    }
+
+    private function deleteFaviconFile(?string $relative): void
+    {
+        if ($relative && str_starts_with($relative, 'uploads/branding/')) {
+            $path = public_path($relative);
+            if (is_file($path)) {
+                @unlink($path);
+            }
+        }
     }
 
     private function runSystemUpdateFromSettings()
@@ -274,12 +344,40 @@ class AdminSettingsController extends BaseController
     public function updateProfile(Request $request)
     {
         $admin = auth()->user();
+        if (!$admin) {
+            return redirect()->route('admin.login');
+        }
+
         $data = $request->validate([
             'name' => 'required|string|max:255',
-            'email' => 'required|email|max:255|unique:users,email,' . ($admin?->id ?? 0),
+            'email' => 'required|email|max:255|unique:users,email,' . $admin->id,
         ]);
-        $admin->update($data);
-        return redirect()->route('admin.settings.index')->with('success', 'Super Admin profile updated');
+
+        $name = trim($data['name']);
+        $email = strtolower(trim($data['email']));
+
+        // Write directly by primary key so model events / guarded attributes /
+        // duplicate-account resolution can never silently skip the update.
+        \DB::table('users')->where('id', $admin->id)->update([
+            'name' => $name,
+            'email' => $email,
+            'updated_at' => now(),
+        ]);
+
+        // Re-read from DB and refresh the session user so the page reflects it.
+        $fresh = \DB::table('users')->where('id', $admin->id)->first(['name', 'email']);
+        $admin->setRawAttributes(array_merge($admin->getAttributes(), [
+            'name' => $fresh->name ?? $name,
+            'email' => $fresh->email ?? $email,
+        ]), true);
+        auth()->setUser($admin);
+
+        if (($fresh->name ?? null) !== $name || ($fresh->email ?? null) !== $email) {
+            return redirect()->route('admin.settings.index')
+                ->with('error', 'Profile save did not persist (DB now has name="' . ($fresh->name ?? '') . '", email="' . ($fresh->email ?? '') . '"). Check DB permissions/triggers on users table.');
+        }
+
+        return redirect()->route('admin.settings.index')->with('success', 'Super Admin profile updated (' . $name . ', ' . $email . ')');
     }
 
     public function updatePassword(Request $request)
@@ -485,6 +583,15 @@ class AdminSettingsController extends BaseController
                 );
                 break;
 
+            case 'gxb_user_welcome':
+                // New gym-owner account confirmation (platform number, 2 params)
+                $result = $whatsapp->sendOwnerWelcome(
+                    $phone,
+                    $request->input('owner_name', 'Test Owner'),
+                    $request->input('gym_name', 'Test Gym')
+                );
+                break;
+
             case 'otp':
             case 'gymxbook_otp':
                 // === EXACT MATCH FOR YOUR APPROVED TEMPLATE ===
@@ -527,6 +634,12 @@ class AdminSettingsController extends BaseController
 
         if (!empty($result['http_status'])) {
             $fullMsg .= ' (HTTP ' . $result['http_status'] . ')';
+        }
+        if (!empty($result['raw']['error'])) {
+            $metaErr = $result['raw']['error'];
+            $fullMsg .= ' — Meta: code ' . ($metaErr['code'] ?? '?')
+                . (isset($metaErr['error_data']['details']) ? ' · ' . $metaErr['error_data']['details'] : '')
+                . (isset($metaErr['error_user_msg']) ? ' · ' . $metaErr['error_user_msg'] : '');
         }
 
         // Special hint for the very common 132001 error

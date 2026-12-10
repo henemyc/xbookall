@@ -8,6 +8,8 @@ import 'package:gymxbook/features/auth/providers/auth_provider.dart';
 import 'package:gymxbook/core/providers/nav_provider.dart';
 import 'package:gymxbook/features/members/providers/members_provider.dart';
 import 'package:gymxbook/features/members/screens/member_detail_screen.dart';
+import 'package:gymxbook/features/reports/report_style_provider.dart';
+import 'package:gymxbook/features/reports/screens/report_layouts.dart';
 
 class ReportsScreen extends ConsumerStatefulWidget {
   const ReportsScreen({super.key});
@@ -83,8 +85,43 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     }
   }
 
+  // ── Alternative layouts (Settings → Appearance → Reports layout) ──
+  Widget _styledBody(ReportStyle style) {
+    final d = ReportData(reports!);
+    final a = ReportActions(
+      openMember: _openMemberDetail,
+      goToMembers: _goToMembers,
+      openDue: () => ref.read(navIndexProvider.notifier).state = 13,
+      openPlan: _showPlanMembersSheet,
+    );
+    final analytics = <Widget>[
+      _calendarCard(),
+      if (d.attendance.isNotEmpty) _chartCard(),
+      if (d.joinLeft.isNotEmpty) _joinLeftChartCard(),
+    ];
+    return switch (style) {
+      ReportStyle.tiles => TilesReport(d: d, a: a, analytics: analytics),
+      ReportStyle.focus => FocusReport(d: d, a: a, analytics: analytics),
+      _ => CompactReport(d: d, a: a, analytics: analytics),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
+    final style = ref.watch(reportStyleProvider);
+    if (!loadingReports && reports != null && style != ReportStyle.classic) {
+      return Scaffold(
+        body: RefreshIndicator(
+          color: AppTheme.brand,
+          onRefresh: () async { await _loadReports(); await _loadCalendar(); },
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(14, 8, 14, context.navSpace + 16),
+            children: [FadeInUp(child: _styledBody(style))],
+          ),
+        ),
+      );
+    }
     return Scaffold(
       body: loadingReports
           ? const SkeletonGrid()
@@ -129,8 +166,18 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                       const SizedBox(height: 24),
                     ],
 
+                    // ── New Joins vs Left (6 months) ──────────────
+                    if ((reports!['join_left_chart'] as List? ?? const []).isNotEmpty) ...[
+                      const SectionHeader('Joined vs Left'),
+                      const SizedBox(height: 12),
+                      FadeInUp(delayMs: 140, child: _joinLeftChartCard()),
+                      const SizedBox(height: 24),
+                    ],
+
                     // ── Expiring in 7 Days ─────────────────────────
-                    _reportListSection('Expiring in 7 Days', reports!['expiring_7days'] as List, AppTheme.warning, Icons.warning_amber_rounded),
+                    _reportListSection('Expiring in 1–7 Days', reports!['expiring_7days'] as List, AppTheme.warning, Icons.warning_amber_rounded),
+                    const SizedBox(height: 14),
+                    _reportListSection('Expiring in 8–14 Days', (reports!['expiring_8_14days'] as List?) ?? const [], AppTheme.info, Icons.schedule_rounded),
                     const SizedBox(height: 14),
 
                     // ── Expired Members ────────────────────────────
@@ -554,6 +601,94 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
           }).toList(),
         ),
       ),
+    );
+  }
+
+  /// New Joins vs Left — last 6 months.
+  /// Top: three stat tiles (Joined / Left / Net). Below: one row per month with
+  /// a mirrored bar — Left grows leftwards in grey, Joined grows rightwards in
+  /// the brand gradient — so growth vs churn is readable at a glance.
+  Widget _joinLeftChartCard() {
+    final chart = (reports!['join_left_chart'] as List).cast<Map>();
+    int v(Map m, String k) => int.tryParse((m[k] ?? 0).toString()) ?? 0;
+    final maxCount = chart.fold<int>(1, (acc, m) { final j = v(m, 'joined'), l = v(m, 'left'); return [acc, j, l].reduce((a, b) => a > b ? a : b); });
+    final totalJoined = chart.fold<int>(0, (a, m) => a + v(m, 'joined'));
+    final totalLeft = chart.fold<int>(0, (a, m) => a + v(m, 'left'));
+    final net = totalJoined - totalLeft;
+    const leftColor = Color(0xFF9CA3AF);
+    final netColor = net > 0 ? AppTheme.success : (net < 0 ? AppTheme.danger : context.tokens.textSecondary);
+
+    Widget stat(String label, String value, Color color, IconData icon) => Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
+        decoration: BoxDecoration(color: color.withOpacity(0.10), borderRadius: BorderRadius.circular(14)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Icon(icon, size: 14, color: color),
+            const SizedBox(width: 4),
+            Text(label, style: context.typo.labelSmall?.copyWith(color: color, fontWeight: FontWeight.w700)),
+          ]),
+          const SizedBox(height: 4),
+          Text(value, style: GoogleFonts.spaceGrotesk(fontSize: 20, fontWeight: FontWeight.w700, color: context.tokens.text, height: 1)),
+        ]),
+      ),
+    );
+
+    Widget monthRow(Map m) {
+      final joined = v(m, 'joined'), left = v(m, 'left');
+      final jf = joined / maxCount, lf = left / maxCount;
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(children: [
+          SizedBox(width: 44, child: Text((m['label'] ?? '').toString(), style: context.typo.labelSmall?.copyWith(fontWeight: FontWeight.w700, color: context.tokens.textSecondary))),
+          // Left side (grey, grows leftwards)
+          Expanded(child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            Text('$left', style: context.typo.labelSmall?.copyWith(fontSize: 10.5, color: left > 0 ? context.tokens.textSecondary : context.tokens.textTertiary)),
+            const SizedBox(width: 5),
+            Expanded(child: Align(alignment: Alignment.centerRight, child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: lf),
+              duration: const Duration(milliseconds: 700),
+              curve: Curves.easeOutCubic,
+              builder: (_, f, __) => FractionallySizedBox(widthFactor: f.clamp(0.0, 1.0), child: Container(height: 12, decoration: BoxDecoration(color: leftColor, borderRadius: const BorderRadius.horizontal(left: Radius.circular(6))))),
+            ))),
+          ])),
+          Container(width: 2, height: 22, margin: const EdgeInsets.symmetric(horizontal: 2), decoration: BoxDecoration(color: context.tokens.border, borderRadius: BorderRadius.circular(1))),
+          // Right side (brand, grows rightwards)
+          Expanded(child: Row(children: [
+            Expanded(child: Align(alignment: Alignment.centerLeft, child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: jf),
+              duration: const Duration(milliseconds: 700),
+              curve: Curves.easeOutCubic,
+              builder: (_, f, __) => FractionallySizedBox(widthFactor: f.clamp(0.0, 1.0), child: Container(height: 12, decoration: const BoxDecoration(gradient: AppTheme.fireGradient, borderRadius: BorderRadius.horizontal(right: Radius.circular(6))))),
+            ))),
+            const SizedBox(width: 5),
+            Text('$joined', style: context.typo.labelSmall?.copyWith(fontSize: 10.5, fontWeight: FontWeight.w700, color: joined > 0 ? context.tokens.text : context.tokens.textTertiary)),
+          ])),
+        ]),
+      );
+    }
+
+    return SurfaceCard(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          stat('Joined', '$totalJoined', AppTheme.success, Icons.person_add_alt_1_rounded),
+          const SizedBox(width: 8),
+          stat('Left', '$totalLeft', const Color(0xFF6B7280), Icons.person_remove_alt_1_rounded),
+          const SizedBox(width: 8),
+          stat('Net', net > 0 ? '+$net' : '$net', netColor, net >= 0 ? Icons.trending_up_rounded : Icons.trending_down_rounded),
+        ]),
+        const SizedBox(height: 14),
+        Row(children: [
+          const SizedBox(width: 44),
+          Expanded(child: Align(alignment: Alignment.centerRight, child: Text('LEFT', style: context.typo.labelSmall?.copyWith(fontSize: 9, letterSpacing: 1, color: context.tokens.textTertiary, fontWeight: FontWeight.w700)))),
+          const SizedBox(width: 6),
+          Expanded(child: Text('JOINED', style: context.typo.labelSmall?.copyWith(fontSize: 9, letterSpacing: 1, color: context.tokens.textTertiary, fontWeight: FontWeight.w700))),
+        ]),
+        const SizedBox(height: 2),
+        ...chart.map(monthRow),
+        const SizedBox(height: 4),
+        Text('Last 6 months', style: context.typo.labelSmall?.copyWith(color: context.tokens.textTertiary)),
+      ]),
     );
   }
 

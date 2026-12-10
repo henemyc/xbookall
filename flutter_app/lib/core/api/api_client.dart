@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../storage/secure_storage.dart';
+import '../utils/app_info.dart';
 
 class ApiClient {
   // ========================================================
@@ -22,10 +23,28 @@ class ApiClient {
   // Token: Authorization: Bearer
   // ========================================================
   static const String baseUrl = 'https://web.gymxbook.com/api';
-  static const String appVersion = '1.2.5';
+  // Read at runtime from the installed build (pubspec.yaml `version:`).
+  // AppInfo.init() runs in main() before the client is created.
+  static String get appVersion => AppInfo.version;
+  // Android applicationId / package name of THIS build.
+  // For custom branded (white-label) builds change this together with
+  // applicationId in android/app/build.gradle (e.g. 'com.spartangymcc.app').
+  // The backend uses it to return a separate app-update version & link for
+  // branded apps, so the default GymXBook update never targets them.
+  static const String appPackageName = 'com.gymxbook.app';
   static String? _cachedToken;
   static final StreamController<void> _authExpiredController = StreamController<void>.broadcast();
   static Stream<void> get authExpired => _authExpiredController.stream;
+
+  /// Emits the trial phase ('readonly' | 'locked') whenever a write is refused
+  /// with HTTP 423 because the plan / trial has ended.
+  static final StreamController<String> _trialLockedController = StreamController<String>.broadcast();
+  static Stream<String> get trialLocked => _trialLockedController.stream;
+
+  /// Full 423 payload (phase, kind, message, ledger) — the app shell listens
+  /// and shows the "plan paused" bottom sheet instead of a long toast.
+  static final StreamController<Map<String, dynamic>> _pausedController = StreamController<Map<String, dynamic>>.broadcast();
+  static Stream<Map<String, dynamic>> get planPaused => _pausedController.stream;
 
   late final Dio _dio;
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
@@ -39,7 +58,9 @@ class ApiClient {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
         'X-App-Platform': 'flutter',
+        'X-App-OS': Platform.isIOS ? 'ios' : 'android', // banner platform targeting
         'X-App-Version': appVersion,
+        'X-App-Package': appPackageName,
       },
     ));
 
@@ -72,6 +93,29 @@ class ApiClient {
         final path = e.requestOptions.path;
         if (status == 401 && !path.endsWith('/login')) {
           _authExpiredController.add(null);
+        } else if (status == 423) {
+          // Soft wall (trial ended OR paid plan expired) → read-only. The server
+          // sends a message with the gym's real numbers; surface it verbatim and
+          // tell the dashboard to show the paused banner.
+          final body = e.response?.data;
+          final msg = body is Map ? (body['error'] ?? body['message'])?.toString() : null;
+          final phase = body is Map ? (body['phase'] ?? 'readonly').toString() : 'readonly';
+          final kind = body is Map ? (body['kind'] ?? 'trial').toString() : 'trial';
+          _trialLockedController.add(phase);
+          _pausedController.add({
+            'phase': phase,
+            'kind': kind,
+            'message': msg,
+            'ledger': body is Map && body['ledger'] is Map ? Map<String, dynamic>.from(body['ledger']) : const <String, dynamic>{},
+          });
+          // Keep the toast short — Android truncates long toasts. The full,
+          // number-specific explanation lives in the bottom sheet.
+          e = DioException(
+            requestOptions: e.requestOptions,
+            response: e.response,
+            type: e.type,
+            error: kind == 'paid' ? 'Subscription expired — renew to continue.' : 'Trial ended — choose a plan to continue.',
+          );
         } else if (status == 403) {
           // Keep the server response intact, but make every Flutter screen
           // show a useful explanation instead of a generic failed message.
@@ -224,9 +268,11 @@ class ApiClient {
     String? city,
     required String acquisitionSource,
     String? acquisitionDetail,
+    String? referralCode,
   }) async {
     try {
       final res = await postV1('/register', data: {
+        if ((referralCode ?? '').trim().isNotEmpty) 'referral_code': referralCode!.trim().toUpperCase(),
         'business_name': businessName,
         'name': name,
         'email': email ?? '',
@@ -291,7 +337,16 @@ class ApiClient {
   }
 
   Future<Map<String, dynamic>> getAppUpdateInfo({required String currentVersion}) async {
-    final res = await getV1('/app-update', query: {'current_version': currentVersion});
+    final res = await getV1('/app-update', query: {
+      'current_version': currentVersion,
+      'package_name': appPackageName,
+    });
+    return _unwrap(res.data);
+  }
+
+  /// Guided trial: checklist, earned days, value ledger, phase, offer.
+  Future<Map<String, dynamic>> getTrialProgress() async {
+    final res = await getV1('/trial/progress');
     return _unwrap(res.data);
   }
 
@@ -397,6 +452,12 @@ class ApiClient {
 
   Future<Map<String, dynamic>> me() async {
     final res = await getV1('/me');
+    return _unwrap(res.data);
+  }
+
+  /// Soft-deletes the signed-in account (login disabled, tokens revoked).
+  Future<Map<String, dynamic>> deleteAccount({required String password}) async {
+    final res = await postV1('/account/delete', data: {'password': password});
     return _unwrap(res.data);
   }
 
@@ -574,6 +635,44 @@ class ApiClient {
 
   Future<Map<String, dynamic>> unfreezeMember(int id) async {
     final res = await postV1('/members/$id/unfreeze');
+    return _unwrap(res.data);
+  }
+
+  // ── Member left / rejoin ──────────────────────────────────────────
+
+  /// Mark an expired member as left (history kept, hidden from lists, phone freed).
+  Future<Map<String, dynamic>> markMemberLeft(int id, {String? reason, String? note}) async {
+    final res = await postV1('/members/$id/leave', data: {
+      if (reason != null && reason.isNotEmpty) 'reason': reason,
+      if (note != null && note.isNotEmpty) 'note': note,
+    });
+    return _unwrap(res.data);
+  }
+
+  /// Bring a left member back (membership stays expired until renewed).
+  Future<Map<String, dynamic>> rejoinMember(int id) async {
+    final res = await postV1('/members/$id/rejoin');
+    return _unwrap(res.data);
+  }
+
+  /// Add Member: `{available, message, left_member: {id,name,left_at,...}?}`.
+  Future<Map<String, dynamic>> checkMemberPhone(String phone) async {
+    final res = await getV1('/members/check-phone', query: {'phone': phone});
+    return _unwrap(res.data);
+  }
+
+  /// Preview of members expired more than [days] days: `{count, members[]}`.
+  Future<Map<String, dynamic>> previewBulkLeave(int days) async {
+    final res = await getV1('/members/bulk-leave', query: {'days': days.toString()});
+    return _unwrap(res.data);
+  }
+
+  /// Mark every member expired more than [days] days ago as Left. Returns `{count}`.
+  Future<Map<String, dynamic>> bulkMarkLeft(int days, {String? reason}) async {
+    final res = await postV1('/members/bulk-leave', data: {
+      'days': days,
+      if (reason != null && reason.isNotEmpty) 'reason': reason,
+    });
     return _unwrap(res.data);
   }
 
@@ -1253,6 +1352,111 @@ class ApiClient {
       'status': status,
       'admin_notes': adminNotes,
     });
+    return _unwrap(res.data);
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Enquiries / Leads (Laravel EnquiryController)
+  // ─────────────────────────────────────────────────────────────
+
+  Future<Map<String, dynamic>> getEnquiries({
+    String status = '',
+    String due = '',
+    String source = '',
+    String priority = '',
+    String search = '',
+    String sort = 'followup',
+    int? assignedTo,
+    int page = 1,
+    int perPage = 25,
+  }) async {
+    final query = <String, dynamic>{
+      'page': page,
+      'per_page': perPage,
+      'sort': sort,
+    };
+    if (status.isNotEmpty) query['status'] = status;
+    if (due.isNotEmpty) query['due'] = due;
+    if (source.isNotEmpty) query['source'] = source;
+    if (priority.isNotEmpty) query['priority'] = priority;
+    if (search.isNotEmpty) query['search'] = search;
+    if (assignedTo != null) query['assigned_to'] = assignedTo;
+    final res = await getV1('/enquiries', query: query);
+    return _unwrapList(res.data, 'enquiries');
+  }
+
+  // ── Refer & Earn (gym owner) ─────────────────────────────────────────
+  Future<Map<String, dynamic>> getReferralSummary() async {
+    final res = await getV1('/referral/me');
+    final d = _unwrap(res.data);
+    return (d['referral'] is Map) ? Map<String, dynamic>.from(d['referral']) : d;
+  }
+
+  /// Public — used on the register screen. Returns {valid, message, referrer_name, bonus_days}.
+  /// Throws DioException with the server message when the code is invalid.
+  Future<Map<String, dynamic>> validateReferralCode(String code, {String? phone, String? email}) async {
+    final res = await postV1('/referral/validate', data: {
+      'code': code.trim().toUpperCase(),
+      'phone': phone ?? '',
+      'email': email ?? '',
+    });
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> getEnquiryStats() async {
+    final res = await getV1('/enquiries/stats');
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> getEnquiryMeta() async {
+    final res = await getV1('/enquiries/meta');
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> getEnquiry(int id) async {
+    final res = await getV1('/enquiries/$id');
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> createEnquiry(Map<String, dynamic> data) async {
+    final res = await postV1('/enquiries', data: data);
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> updateEnquiry(int id, Map<String, dynamic> data) async {
+    final res = await putV1('/enquiries/$id', data: data);
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> deleteEnquiry(int id) async {
+    final res = await deleteV1('/enquiries/$id');
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> addEnquiryFollowup(int id, Map<String, dynamic> data) async {
+    final res = await postV1('/enquiries/$id/followups', data: data);
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> setEnquiryStatus(int id, Map<String, dynamic> data) async {
+    final res = await postV1('/enquiries/$id/status', data: data);
+    return _unwrap(res.data);
+  }
+
+  Future<Map<String, dynamic>> assignEnquiry(int id, int? userId) async {
+    final res = await postV1('/enquiries/$id/assign', data: {'assigned_to': userId});
+    return _unwrap(res.data);
+  }
+
+  /// Prefill payload for the Add Member screen (GET).
+  Future<Map<String, dynamic>> getEnquiryConvertPrefill(int id) async {
+    final res = await getV1('/enquiries/$id/convert');
+    return _unwrap(res.data);
+  }
+
+  /// Link an already-created member to the enquiry and close the lead.
+  Future<Map<String, dynamic>> markEnquiryConverted(int id, int memberId) async {
+    final res = await postV1('/enquiries/$id/converted', data: {'member_id': memberId});
     return _unwrap(res.data);
   }
 

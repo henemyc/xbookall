@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -12,6 +13,12 @@ import 'package:gymxbook/features/members/providers/members_provider.dart';
 import 'package:gymxbook/features/members/screens/add_member_screen.dart';
 import 'package:gymxbook/features/subscription/screens/subscription_screen.dart';
 import 'package:gymxbook/core/utils/date_formatter.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:gymxbook/features/dashboard/widgets/hero_slider.dart';
+import 'package:gymxbook/features/referral/screens/refer_earn_screen.dart';
+import 'package:gymxbook/features/trial/trial_provider.dart';
+import 'package:gymxbook/features/trial/widgets/trial_progress_card.dart';
+import 'package:gymxbook/features/trial/widgets/trial_readonly_banner.dart';
 
 // Dashboard member filters support Expired Members View All.
 class DashboardScreen extends ConsumerStatefulWidget {
@@ -19,6 +26,9 @@ class DashboardScreen extends ConsumerStatefulWidget {
   @override
   ConsumerState<DashboardScreen> createState() => _DashboardScreenState();
 }
+
+/// Which flavour of member row the dashboard list is rendering.
+enum _RowKind { expiring, expired, recent }
 
 class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   Map<String, dynamic>? data;
@@ -36,6 +46,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     try {
       final res = await ref.read(apiClientProvider).dashboard();
       if (mounted) setState(() { data = res; loading = false; });
+      ref.read(trialProvider.notifier).load(); // Task 59: refresh checklist / phase
     } catch (e) {
       if (mounted) setState(() { error = e.toString(); loading = false; });
     }
@@ -45,7 +56,46 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     try {
       final res = await ref.read(apiClientProvider).dashboard();
       if (mounted) setState(() { data = res; error = null; });
+      ref.read(trialProvider.notifier).load();
     } catch (_) {}
+  }
+
+  // ── Hero banners (Super Admin → Banners) ───────────────────────────
+  List<HeroBanner> get _banners {
+    final raw = data?['banners'];
+    if (raw is! List) return const [];
+    return raw.whereType<Map>().map((m) => HeroBanner.fromMap(Map<String, dynamic>.from(m))).where((b) => b.id > 0).toList();
+  }
+
+  void _bannerEvent(HeroBanner b, String event) {
+    // fire-and-forget; aggregated per day on the server
+    ref.read(apiClientProvider).postV1('/banners/${b.id}/event', data: {'event': event}).catchError((_) => null);
+  }
+
+  Future<void> _openBanner(HeroBanner b) async {
+    _bannerEvent(b, 'tap');
+    final v = (b.actionValue ?? '').trim();
+    if (b.actionType == 'url') {
+      final uri = Uri.tryParse(v);
+      if (uri != null) {
+        try { await launchUrl(uri, mode: LaunchMode.externalApplication); } catch (_) {}
+      }
+      return;
+    }
+    if (b.actionType != 'route' || !mounted) return;
+    // In-app routes (must stay in sync with AppBanner::ROUTES on the server)
+    const navIndex = {'/members': 1, '/attendance': 2, '/reports': 3, '/settings': 14, '/whatsapp': 14, '/enquiries': 17};
+    switch (v) {
+      case '/subscription':
+        Navigator.push(context, MaterialPageRoute(builder: (_) => const SubscriptionScreen()));
+        break;
+      case '/refer-earn':
+        Navigator.push(context, MaterialPageRoute(builder: (_) => const ReferEarnScreen()));
+        break;
+      default:
+        final idx = navIndex[v];
+        if (idx != null) ref.read(navIndexProvider.notifier).state = idx;
+    }
   }
 
   String _greeting() {
@@ -112,6 +162,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
+  /// True while the gym is in grace / view-only / locked — the renew banner
+  /// replaces the greeting hero so there is never two banners stacked.
+  bool get _planNeedsAttention {
+    final t = ref.watch(trialProvider);
+    return t.loaded && (t.isPaused || t.isGrace);
+  }
+
   @override
   Widget build(BuildContext context) {
     if (loading) return const _DashboardSkeleton();
@@ -149,8 +206,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           sliver: SliverList(
             delegate: SliverChildListDelegate([
 
-          // ── Single Hero: regular greeting OR trial offer (not both) ──
-          FadeInUp(child: _heroCard(name, data?['trial_offer'] as Map<String, dynamic>?)),
+          // ── Top of page: exactly ONE hero.
+          //    Plan paused / grace  → the renew banner only (no "running smoothly",
+          //    no promo slider — nothing should compete with "Renew now").
+          //    Otherwise            → greeting / trial offer + Super-Admin banners.
+          if (_planNeedsAttention)
+            const TrialReadOnlyBanner(margin: EdgeInsets.zero)
+          else
+            FadeInUp(
+              child: HeroSlider(
+                firstSlide: _heroCard(name, data?['trial_offer'] as Map<String, dynamic>?),
+                banners: _banners,
+                onTap: _openBanner,
+                onImpression: (b) => _bannerEvent(b, 'impression'),
+              ),
+            ),
+          // ── Guided trial (Task 59): activation checklist (hides itself when paused) ──
+          const TrialProgressCard(margin: EdgeInsets.only(top: 14)),
           const SizedBox(height: 18),
 
           // ── Stats grid (row 1) ─────────────────────────────────
@@ -231,7 +303,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
           const SectionHeader('Quick Actions'),
           const SizedBox(height: 14),
-          FadeInUp(delayMs: 160, child: Row(children: [
+          FadeInUp(delayMs: 160, child: IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _quickAction(Icons.person_add_rounded, 'Add\nMember', AppTheme.brand, () async {
               final created = await Navigator.push(context, MaterialPageRoute(builder: (_) => const AddMemberScreen()));
               if (created == true) _load();
@@ -240,29 +312,55 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             _quickAction(Icons.receipt_long_rounded, 'Invoice', AppTheme.success, () => ref.read(navIndexProvider.notifier).state = 13),
             _quickAction(Icons.account_balance_wallet_rounded, 'Add\nExpense', AppTheme.danger, () => ref.read(navIndexProvider.notifier).state = 8),
             _quickAction(Icons.campaign_rounded, 'Notices', const Color(0xFF8B5CF6), () => ref.read(navIndexProvider.notifier).state = 10),
-          ])),
+          ]))),
           const SizedBox(height: 24),
 
-          SectionHeader('Recent Members', action: 'View all', onAction: () => ref.read(navIndexProvider.notifier).state = 1),
-          const SizedBox(height: 12),
-          ...((data!['recent_members'] as List?) ?? [])
-              .take(3)
-              .toList()
-              .asMap()
-              .entries
-              .map((e) => FadeInUp(
-                    delayMs: 180 + e.key * 40,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: _memberRow(e.value),
-                    ),
-                  )),
-
+          // 1. Expiring soon (≤ 5 days) → View all = expiring in 14 days
+          _memberSection(
+            title: 'Expiring Soon',
+            subtitle: 'Next 5 days',
+            list: (data!['expiring_members'] as List?) ?? [],
+            kind: _RowKind.expiring,
+            onViewAll: () { ref.read(membersProvider.notifier).load(status: 'expiring_14'); ref.read(navIndexProvider.notifier).state = 1; },
+            emptyIcon: Icons.event_available_rounded,
+            emptyColor: AppTheme.success,
+            emptyTitle: 'No renewals due this week',
+            emptySub: 'Nobody expires in the next 5 days. Nice.',
+            delay: 180,
+          ),
           const SizedBox(height: 18),
-          SectionHeader('Expired Members', action: 'View all', onAction: () { ref.read(membersProvider.notifier).load(status: 'expired'); ref.read(navIndexProvider.notifier).state = 1; }),
-          const SizedBox(height: 12),
-          ...((data!['expired_members'] as List?) ?? []).take(3).map((m) => Padding(padding: const EdgeInsets.only(bottom: 10), child: _memberRow(Map<String, dynamic>.from(m as Map), expired: true))),
-          if (((data!['expired_members'] as List?) ?? []).isEmpty) Text('No expired members', style: context.typo.bodySmall?.copyWith(color: context.tokens.textTertiary)),
+
+          // 2. Expired
+          _memberSection(
+            title: 'Expired Members',
+            list: (data!['expired_members'] as List?) ?? [],
+            kind: _RowKind.expired,
+            onViewAll: () { ref.read(membersProvider.notifier).load(status: 'expired'); ref.read(navIndexProvider.notifier).state = 1; },
+            emptyIcon: Icons.verified_rounded,
+            emptyColor: AppTheme.info,
+            emptyTitle: 'No expired members',
+            emptySub: 'Every member has an active plan.',
+            delay: 260,
+          ),
+          const SizedBox(height: 18),
+
+          // 3. Recently joined
+          _memberSection(
+            title: 'Recent Members',
+            list: (data!['recent_members'] as List?) ?? [],
+            kind: _RowKind.recent,
+            onViewAll: () { ref.read(membersProvider.notifier).load(status: 'all'); ref.read(navIndexProvider.notifier).state = 1; },
+            emptyIcon: Icons.person_add_alt_1_rounded,
+            emptyColor: AppTheme.brand,
+            emptyTitle: 'No members yet',
+            emptySub: 'Add your first member to see them here.',
+            emptyAction: 'Add member',
+            onEmptyAction: () async {
+              final created = await Navigator.push(context, MaterialPageRoute(builder: (_) => const AddMemberScreen()));
+              if (created == true) _load();
+            },
+            delay: 340,
+          ),
           const SizedBox(height: 14),
           const SectionHeader("Today's Attendance"),
           const SizedBox(height: 12),
@@ -309,7 +407,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final isTrialActive = trialOffer != null && trialOffer['is_active'] == true;
     final secondsRemaining = trialOffer != null ? (trialOffer['seconds_remaining'] as int? ?? 0) : 0;
 
-    if (isTrialActive && secondsRemaining > 0) {
+    // iOS: App Store rules don't allow promoting out-of-app purchase of the
+    // GymXBook subscription, so the paid-offer hero is Android-only.
+    final isIOS = defaultTargetPlatform == TargetPlatform.iOS;
+    if (isTrialActive && secondsRemaining > 0 && !isIOS) {
       return _OfferHeroCard(name: name, trialOffer: trialOffer);
     }
 
@@ -375,33 +476,135 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
-  Widget _quickAction(IconData icon, String label, Color color, VoidCallback onTap) {
+  /// Quick actions are intentionally monochrome (neutral grey) — the colour
+  /// argument is kept so call sites stay untouched, but it is not used.
+  Widget _quickAction(IconData icon, String label, Color _, VoidCallback onTap) {
+    final tk = context.tokens;
     return Expanded(
       child: Pressable(
         onTap: onTap,
         radius: 20,
         child: Column(children: [
+          // Icon sits in a white card (same surface/shadow as the stat tiles);
+          // the label stays outside, below it.
           Center(
-            child: Container(
-              width: 62,
-              height: 62,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(16), border: Border.all(color: color.withOpacity(0.12))),
-              child: Icon(icon, color: color, size: 28),
+            child: SurfaceCard(
+              padding: EdgeInsets.zero,
+              radius: 16,
+              child: SizedBox(
+                width: 62,
+                height: 62,
+                child: Icon(icon, color: tk.textSecondary, size: 28),
+              ),
             ),
           ),
           const SizedBox(height: 7),
           SizedBox(
             height: 28,
-            child: Text(label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: context.typo.bodySmall?.copyWith(fontWeight: FontWeight.w600, fontSize: 10.5, height: 1.15)),
+            child: Text(label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis,
+                style: context.typo.bodySmall?.copyWith(fontWeight: FontWeight.w600, fontSize: 10.5, height: 1.15)),
           ),
         ]),
       ),
     );
   }
 
-  Widget _memberRow(Map m, {bool expired = false}) {
+  /// Section header + up to 3 member rows, or a friendly empty card.
+  Widget _memberSection({
+    required String title,
+    String? subtitle,
+    required List list,
+    required _RowKind kind,
+    required VoidCallback onViewAll,
+    required IconData emptyIcon,
+    required Color emptyColor,
+    required String emptyTitle,
+    required String emptySub,
+    String? emptyAction,
+    VoidCallback? onEmptyAction,
+    int delay = 180,
+  }) {
+    final tk = context.tokens;
+    final rows = list.take(3).toList();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+        Expanded(child: SectionHeader(title, action: rows.isEmpty ? null : 'View all', onAction: rows.isEmpty ? null : onViewAll)),
+      ]),
+      if (subtitle != null && rows.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Text(subtitle, style: context.typo.bodySmall?.copyWith(color: tk.textTertiary)),
+        ),
+      const SizedBox(height: 12),
+      if (rows.isEmpty)
+        FadeInUp(
+          delayMs: delay,
+          child: SurfaceCard(
+            padding: const EdgeInsets.all(14),
+            child: Row(children: [
+              Container(
+                width: 44, height: 44,
+                decoration: BoxDecoration(color: emptyColor.withOpacity(.10), borderRadius: BorderRadius.circular(14)),
+                child: Icon(emptyIcon, color: emptyColor, size: 22),
+              ),
+              const SizedBox(width: 12),
+              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(emptyTitle, style: context.typo.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 2),
+                Text(emptySub, style: context.typo.bodySmall?.copyWith(color: tk.textTertiary, height: 1.3)),
+              ])),
+              if (emptyAction != null && onEmptyAction != null) ...[
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: onEmptyAction,
+                  style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10), minimumSize: const Size(0, 34), visualDensity: VisualDensity.compact),
+                  child: Text(emptyAction, style: context.typo.labelMedium?.copyWith(color: AppTheme.brand, fontWeight: FontWeight.w800)),
+                ),
+              ],
+            ]),
+          ),
+        )
+      else
+        ...rows.asMap().entries.map((e) => FadeInUp(
+              delayMs: delay + e.key * 40,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _memberRow(Map<String, dynamic>.from(e.value as Map), kind: kind),
+              ),
+            )),
+    ]);
+  }
+
+  Widget _memberRow(Map m, {_RowKind kind = _RowKind.recent}) {
     final memberId = int.tryParse((m['id'] ?? m['user_id'] ?? 0).toString()) ?? 0;
+    final tk = context.tokens;
+    final plan = (m['plan_name'] ?? 'No Plan').toString();
+
+    String line;
+    Color lineColor = tk.textTertiary;
+    Widget? trailing;
+    switch (kind) {
+      case _RowKind.expiring:
+        final days = _daysUntil(m['membership_expiry_date']);
+        line = '$plan • ${DateFormatter.formatDate((m['membership_expiry_date'] ?? '').toString())}';
+        final urgent = days != null && days <= 2;
+        final badgeColor = urgent ? AppTheme.danger : AppTheme.warning;
+        final badgeText = days == null ? 'Soon' : days <= 0 ? 'Today' : days == 1 ? 'Tomorrow' : '$days days';
+        trailing = Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          decoration: BoxDecoration(color: badgeColor.withOpacity(.12), borderRadius: BorderRadius.circular(8)),
+          child: Text(badgeText, style: context.typo.labelSmall?.copyWith(color: badgeColor, fontWeight: FontWeight.w800)),
+        );
+        break;
+      case _RowKind.expired:
+        line = '$plan • ${_expiredAgo(m['membership_expiry_date'])}';
+        lineColor = AppTheme.danger;
+        break;
+      case _RowKind.recent:
+        line = '$plan${m['joined_at'] != null ? ' • Joined ${DateFormatter.formatDate(m['joined_at'].toString())}' : ''}';
+        break;
+    }
+
     return SurfaceCard(
       padding: const EdgeInsets.all(12),
       onTap: () async {
@@ -414,16 +617,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         GxAvatar(name: m['name'] ?? 'M', imageUrl: m['profile_photo_url']?.toString(), size: 44),
         const SizedBox(width: 12),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(m['name'] ?? '', style: context.typo.titleSmall),
+          Text(m['name'] ?? '', maxLines: 1, overflow: TextOverflow.ellipsis, style: context.typo.titleSmall),
           const SizedBox(height: 2),
-          Text(expired
-              ? '${m['plan_name'] ?? 'No Plan'} • ${_expiredAgo(m['membership_expiry_date'])}'
-              : '${m['plan_name'] ?? 'No Plan'}${m['joined_at'] != null ? ' • Joined ${DateFormatter.formatDate(m['joined_at'].toString())}' : ''}',
-            style: context.typo.bodySmall?.copyWith(color: expired ? AppTheme.danger : context.tokens.textTertiary)), 
+          Text(line, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.typo.bodySmall?.copyWith(color: lineColor)),
         ])),
-        Icon(Icons.chevron_right_rounded, size: 20, color: context.tokens.textTertiary),
+        if (trailing != null) ...[const SizedBox(width: 8), trailing],
+        const SizedBox(width: 4),
+        Icon(Icons.chevron_right_rounded, size: 20, color: tk.textTertiary),
       ]),
     );
+  }
+
+  /// Days from today until [raw] (0 = today, negative = past); null if unparsable.
+  int? _daysUntil(dynamic raw) {
+    final date = DateTime.tryParse((raw ?? '').toString());
+    if (date == null) return null;
+    final now = DateTime.now();
+    return DateTime(date.year, date.month, date.day).difference(DateTime(now.year, now.month, now.day)).inDays;
   }
 
   String _expiredAgo(dynamic raw) {
@@ -596,14 +806,20 @@ class _OfferHeroCardState extends ConsumerState<_OfferHeroCard> with TickerProvi
                             duration: const Duration(milliseconds: 450),
                             transitionBuilder: (child, anim) => FadeTransition(opacity: anim, child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.25), end: Offset.zero).animate(anim), child: child)),
                             child: RichText(
-                              key: ValueKey('$bronzeOff-$silverOff'),
-                              text: TextSpan(children: [
-                                TextSpan(text: 'Save ', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
-                                TextSpan(text: '₹$bronzeOff', style: GoogleFonts.spaceGrotesk(color: const Color(0xFFFFB020), fontSize: 17, fontWeight: FontWeight.w900)),
-                                TextSpan(text: ' on Bronze ', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
-                                TextSpan(text: '₹$silverOff', style: GoogleFonts.spaceGrotesk(color: const Color(0xFF60A5FA), fontSize: 17, fontWeight: FontWeight.w900)),
-                                TextSpan(text: ' on Silver plans', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
-                              ]),
+                              key: ValueKey('$bronzeOff-$silverOff-${widget.trialOffer['percent']}'),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              text: widget.trialOffer['percent'] != null
+                                  ? TextSpan(children: [
+                                      TextSpan(text: 'Save ', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                                      TextSpan(text: '${widget.trialOffer['percent']}%', style: GoogleFonts.spaceGrotesk(color: const Color(0xFFFFB020), fontSize: 18, fontWeight: FontWeight.w900)),
+                                      TextSpan(text: ' on your first year', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                                    ])
+                                  : TextSpan(children: [
+                                      TextSpan(text: 'Save up to ', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                                      TextSpan(text: '₹$silverOff', style: GoogleFonts.spaceGrotesk(color: const Color(0xFFFFB020), fontSize: 18, fontWeight: FontWeight.w900)),
+                                      TextSpan(text: ' on your plan', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                                    ]),
                             ),
                           ),
                         ),
